@@ -43,6 +43,14 @@ See `/app/memory/test_credentials.md`.
 - P2: Fuel price alerts (spike notifications)
 - P3: PWA + offline receipt capture with sync
 
+## Iteration 5 (28 Jul 2026) — Refuel range filter, Auto Sync, Recap, Economy averages
+- ✅ Refuels page has a shared **date range picker** (7D/30D/90D/1Y/YTD/All/Custom) alongside the vehicle filter — combine to see one car's fills over any period
+- ✅ **Auto fuel-price sync** — daily background task scrapes goodreturns.in for the configured city; admin can trigger manually via **Sync Now** in Settings → Fuel Prices; live-verified against Ahmedabad rates (Petrol/Diesel/CNG)
+- ✅ **Weekly Recap card** on Dashboard (in-app, no email service required) — totals, best/worst mileage vehicle, top station, biggest fill-up
+- ✅ **1W / 1M / 1Y period averages** for fuel economy on the Reports vehicle chart
+- ✅ `GET /api/reports/economy/{id}` and `/api/refuels` accept `date_from`/`date_to`; new `GET /api/reports/weekly-recap`
+- ✅ 37/37 backend pytest + 100% frontend flows (post cosmetic fix on sync response schema)
+
 ## Iteration 4 (28 Jul 2026) — Camera-first refuel, prevailing rates, dual-fuel
 - ✅ Camera-first New Refuel: **Take Photo** (capture="environment") and **Choose from Photos** buttons
 - ✅ Streamlined manual form: only Vehicle, Odometer, Date/Time, Total Amount are required; rate & litres are collapsed and auto

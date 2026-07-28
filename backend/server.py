@@ -542,7 +542,14 @@ async def sync_fuel_prices(city: str = "Ahmedabad") -> dict:
         }},
         upsert=True,
     )
-    return {"ok": True, "prices": merged, "synced": list(scraped.keys()), "last_sync_at": now}
+    return {
+        "ok": True,
+        "prices": merged,
+        "synced": list(scraped.keys()),
+        "last_sync_at": now,
+        "last_sync_status": f"synced {len(scraped)} of 3",
+        "sync_source": "goodreturns.in",
+    }
 
 
 @api.get("/settings/fuel-prices")
