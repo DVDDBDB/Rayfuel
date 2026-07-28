@@ -1,89 +1,590 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, UploadFile, File
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
-import os
-import logging
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
-import uuid
-from datetime import datetime, timezone
-
 
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+load_dotenv(ROOT_DIR / ".env")
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
+import os
+import uuid
+import base64
+import json
+import logging
+import re
+from datetime import datetime, timezone, timedelta
+from typing import List, Optional, Literal
+
+import bcrypt
+import jwt as pyjwt
+from pydantic import BaseModel, Field, EmailStr
+
+# ---------- DB ----------
+mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+db = client[os.environ["DB_NAME"]]
 
-# Create the main app without a prefix
-app = FastAPI()
+JWT_SECRET = os.environ["JWT_SECRET"]
+JWT_ALGO = "HS256"
+JWT_TTL_HOURS = 24 * 7
 
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("fueltrack")
+
+# ---------- App ----------
+app = FastAPI(title="FuelTrack API")
+api = APIRouter(prefix="/api")
+bearer_scheme = HTTPBearer(auto_error=False)
 
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+# ---------- Utils ----------
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
-async def root():
-    return {"message": "Hello World"}
+def iso(dt: datetime) -> str:
+    return dt.isoformat()
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
+def hash_password(pw: str) -> str:
+    return bcrypt.hashpw(pw.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
-# Include the router in the main app
-app.include_router(api_router)
+
+def verify_password(pw: str, hashed: str) -> bool:
+    return bcrypt.checkpw(pw.encode("utf-8"), hashed.encode("utf-8"))
+
+
+def create_token(user_id: str, email: str, role: str) -> str:
+    payload = {
+        "sub": user_id,
+        "email": email,
+        "role": role,
+        "exp": now_utc() + timedelta(hours=JWT_TTL_HOURS),
+        "iat": now_utc(),
+    }
+    return pyjwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGO)
+
+
+async def get_current_user(
+    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> dict:
+    if creds is None:
+        raise HTTPException(401, "Not authenticated")
+    try:
+        payload = pyjwt.decode(creds.credentials, JWT_SECRET, algorithms=[JWT_ALGO])
+    except pyjwt.ExpiredSignatureError:
+        raise HTTPException(401, "Token expired")
+    except pyjwt.InvalidTokenError:
+        raise HTTPException(401, "Invalid token")
+    user = await db.users.find_one({"id": payload["sub"]})
+    if not user:
+        raise HTTPException(401, "User not found")
+    user.pop("_id", None)
+    user.pop("password_hash", None)
+    return user
+
+
+async def require_admin(user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "admin":
+        raise HTTPException(403, "Admin access required")
+    return user
+
+
+# ---------- Models ----------
+class RegisterIn(BaseModel):
+    name: str
+    email: EmailStr
+    password: str
+
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class VehicleIn(BaseModel):
+    number: str
+    name: str
+    fuel_type: Literal["Petrol", "Diesel", "CNG", "EV"] = "Petrol"
+    initial_odometer: float = 0
+
+
+class VehicleOut(VehicleIn):
+    id: str
+    created_at: str
+
+
+class RefuelIn(BaseModel):
+    vehicle_id: str
+    odometer: float
+    litres: float
+    rate: float  # price per litre
+    amount: float  # total amount
+    station: Optional[str] = None
+    fuel_type: Optional[str] = None
+    refuelled_at: Optional[str] = None  # ISO string; server sets to now() if missing
+    notes: Optional[str] = None
+
+
+class RefuelOut(RefuelIn):
+    id: str
+    user_id: str
+    created_at: str
+    km_since_last: Optional[float] = None
+    mileage: Optional[float] = None  # km/l on this fillup
+    cost_per_km: Optional[float] = None
+
+
+# ---------- Auth Routes ----------
+@api.post("/auth/register")
+async def register(data: RegisterIn):
+    email = data.email.lower().strip()
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(400, "Email already registered")
+    user_id = str(uuid.uuid4())
+    doc = {
+        "id": user_id,
+        "email": email,
+        "name": data.name.strip(),
+        "role": "user",
+        "password_hash": hash_password(data.password),
+        "created_at": iso(now_utc()),
+    }
+    await db.users.insert_one(doc)
+    token = create_token(user_id, email, "user")
+    doc.pop("_id", None)
+    doc.pop("password_hash", None)
+    return {"token": token, "user": doc}
+
+
+@api.post("/auth/login")
+async def login(data: LoginIn):
+    email = data.email.lower().strip()
+    user = await db.users.find_one({"email": email})
+    if not user or not verify_password(data.password, user["password_hash"]):
+        raise HTTPException(401, "Invalid email or password")
+    token = create_token(user["id"], user["email"], user["role"])
+    user.pop("_id", None)
+    user.pop("password_hash", None)
+    return {"token": token, "user": user}
+
+
+@api.get("/auth/me")
+async def me(user: dict = Depends(get_current_user)):
+    return user
+
+
+@api.post("/auth/logout")
+async def logout(user: dict = Depends(get_current_user)):
+    return {"ok": True}
+
+
+# ---------- Vehicles (admin can CRUD; users can list) ----------
+@api.get("/vehicles", response_model=List[VehicleOut])
+async def list_vehicles(user: dict = Depends(get_current_user)):
+    docs = await db.vehicles.find({}, {"_id": 0}).sort("created_at", -1).to_list(1000)
+    return docs
+
+
+@api.post("/vehicles", response_model=VehicleOut)
+async def create_vehicle(data: VehicleIn, admin: dict = Depends(require_admin)):
+    number = data.number.strip().upper()
+    if await db.vehicles.find_one({"number": number}):
+        raise HTTPException(400, "Vehicle number already exists")
+    doc = data.model_dump()
+    doc["number"] = number
+    doc["id"] = str(uuid.uuid4())
+    doc["created_at"] = iso(now_utc())
+    await db.vehicles.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+@api.put("/vehicles/{vid}", response_model=VehicleOut)
+async def update_vehicle(vid: str, data: VehicleIn, admin: dict = Depends(require_admin)):
+    number = data.number.strip().upper()
+    existing = await db.vehicles.find_one({"id": vid})
+    if not existing:
+        raise HTTPException(404, "Vehicle not found")
+    dup = await db.vehicles.find_one({"number": number, "id": {"$ne": vid}})
+    if dup:
+        raise HTTPException(400, "Another vehicle already uses this number")
+    update = data.model_dump()
+    update["number"] = number
+    await db.vehicles.update_one({"id": vid}, {"$set": update})
+    doc = await db.vehicles.find_one({"id": vid}, {"_id": 0})
+    return doc
+
+
+@api.delete("/vehicles/{vid}")
+async def delete_vehicle(vid: str, admin: dict = Depends(require_admin)):
+    r = await db.vehicles.delete_one({"id": vid})
+    if r.deleted_count == 0:
+        raise HTTPException(404, "Vehicle not found")
+    await db.refuels.delete_many({"vehicle_id": vid})
+    return {"ok": True}
+
+
+# ---------- Refuels ----------
+async def _enrich_refuel(r: dict) -> dict:
+    """Attach km_since_last, mileage, cost_per_km using prior refuel of same vehicle."""
+    prev = await db.refuels.find_one(
+        {
+            "vehicle_id": r["vehicle_id"],
+            "refuelled_at": {"$lt": r["refuelled_at"]},
+        },
+        sort=[("refuelled_at", -1)],
+    )
+    if prev:
+        km = r["odometer"] - prev["odometer"]
+        r["km_since_last"] = round(km, 2) if km >= 0 else None
+        if r.get("litres") and km > 0:
+            r["mileage"] = round(km / r["litres"], 2)
+        if r.get("amount") and km > 0:
+            r["cost_per_km"] = round(r["amount"] / km, 2)
+    else:
+        # first refuel: try initial_odometer
+        veh = await db.vehicles.find_one({"id": r["vehicle_id"]})
+        if veh and veh.get("initial_odometer") is not None:
+            km = r["odometer"] - veh["initial_odometer"]
+            if km > 0:
+                r["km_since_last"] = round(km, 2)
+                if r.get("litres"):
+                    r["mileage"] = round(km / r["litres"], 2)
+                if r.get("amount"):
+                    r["cost_per_km"] = round(r["amount"] / km, 2)
+    return r
+
+
+@api.post("/refuels", response_model=RefuelOut)
+async def create_refuel(data: RefuelIn, user: dict = Depends(get_current_user)):
+    veh = await db.vehicles.find_one({"id": data.vehicle_id})
+    if not veh:
+        raise HTTPException(400, "Vehicle not found")
+    when_iso = data.refuelled_at or iso(now_utc())
+    doc = data.model_dump()
+    doc["refuelled_at"] = when_iso
+    doc["id"] = str(uuid.uuid4())
+    doc["user_id"] = user["id"]
+    doc["created_at"] = iso(now_utc())
+    await db.refuels.insert_one(doc)
+    doc.pop("_id", None)
+    doc = await _enrich_refuel(doc)
+    return doc
+
+
+@api.get("/refuels", response_model=List[RefuelOut])
+async def list_refuels(
+    vehicle_id: Optional[str] = None,
+    limit: int = 200,
+    user: dict = Depends(get_current_user),
+):
+    q: dict = {}
+    if vehicle_id:
+        q["vehicle_id"] = vehicle_id
+    docs = (
+        await db.refuels.find(q, {"_id": 0})
+        .sort("refuelled_at", -1)
+        .to_list(limit)
+    )
+    enriched = [await _enrich_refuel(d) for d in docs]
+    return enriched
+
+
+@api.delete("/refuels/{rid}")
+async def delete_refuel(rid: str, user: dict = Depends(get_current_user)):
+    r = await db.refuels.delete_one({"id": rid})
+    if r.deleted_count == 0:
+        raise HTTPException(404, "Refuel not found")
+    return {"ok": True}
+
+
+# ---------- OCR ----------
+class OcrOut(BaseModel):
+    amount: Optional[float] = None
+    rate: Optional[float] = None
+    litres: Optional[float] = None
+    station: Optional[str] = None
+    fuel_type: Optional[str] = None
+    refuelled_at: Optional[str] = None
+    raw: Optional[str] = None
+
+
+def _extract_json_block(text: str) -> Optional[dict]:
+    """Extract the first {...} JSON block from LLM output."""
+    if not text:
+        return None
+    # try fenced code
+    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    if m:
+        try:
+            return json.loads(m.group(1))
+        except json.JSONDecodeError:
+            pass
+    # find first balanced-looking {...}
+    m = re.search(r"\{.*\}", text, re.DOTALL)
+    if m:
+        try:
+            return json.loads(m.group(0))
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+@api.post("/ocr/receipt", response_model=OcrOut)
+async def ocr_receipt(
+    file: UploadFile = File(...), user: dict = Depends(get_current_user)
+):
+    from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(400, "Empty file")
+    b64 = base64.b64encode(raw_bytes).decode("utf-8")
+
+    system = (
+        "You are an OCR extraction assistant for Indian fuel pump receipts. "
+        "Return ONLY a compact JSON object with these keys (use null if unknown): "
+        "amount (total INR paid, number), rate (price per litre INR, number), "
+        "litres (volume in litres, number), station (fuel station / brand name, string), "
+        "fuel_type (one of Petrol|Diesel|CNG|EV, string), "
+        "refuelled_at (ISO 8601 datetime like 2025-04-12T18:32:00, string). "
+        "Do not include currency symbols or units — numbers only. No commentary."
+    )
+    llm_key = os.environ.get("EMERGENT_LLM_KEY", "")
+    chat = LlmChat(
+        api_key=llm_key,
+        session_id=f"ocr-{uuid.uuid4()}",
+        system_message=system,
+    ).with_model("gemini", "gemini-3-flash-preview")
+
+    img = ImageContent(image_base64=b64)
+    msg = UserMessage(
+        text="Extract the required fields from this fuel receipt image.",
+        file_contents=[img],
+    )
+    try:
+        reply = await chat.send_message(msg)
+    except Exception as e:
+        logger.exception("OCR call failed")
+        raise HTTPException(502, f"OCR failed: {e}")
+
+    text = reply if isinstance(reply, str) else str(reply)
+    parsed = _extract_json_block(text) or {}
+    out = OcrOut(
+        amount=_to_float(parsed.get("amount")),
+        rate=_to_float(parsed.get("rate")),
+        litres=_to_float(parsed.get("litres")),
+        station=_to_str(parsed.get("station")),
+        fuel_type=_to_str(parsed.get("fuel_type")),
+        refuelled_at=_to_str(parsed.get("refuelled_at")),
+        raw=text[:2000],
+    )
+    return out
+
+
+def _to_float(v):
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    try:
+        s = str(v).replace(",", "").replace("₹", "").strip()
+        return float(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_str(v):
+    if v is None:
+        return None
+    s = str(v).strip()
+    return s or None
+
+
+# ---------- Reports ----------
+def _period_start(period: str) -> datetime:
+    today = datetime.now(timezone.utc)
+    if period == "day":
+        return today.replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "week":
+        return (today - timedelta(days=7)).replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "month":
+        return (today - timedelta(days=30)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return today - timedelta(days=365 * 10)
+
+
+@api.get("/reports/summary")
+async def report_summary(user: dict = Depends(get_current_user)):
+    now = now_utc()
+    starts = {
+        "day": now.replace(hour=0, minute=0, second=0, microsecond=0),
+        "week": (now - timedelta(days=7)),
+        "month": (now - timedelta(days=30)),
+    }
+    totals = {}
+    for k, s in starts.items():
+        docs = await db.refuels.find(
+            {"refuelled_at": {"$gte": iso(s)}}, {"_id": 0, "amount": 1, "litres": 1}
+        ).to_list(10000)
+        totals[k] = {
+            "amount": round(sum(d.get("amount", 0) or 0 for d in docs), 2),
+            "litres": round(sum(d.get("litres", 0) or 0 for d in docs), 2),
+            "count": len(docs),
+        }
+    # per-vehicle stats
+    vehicles = await db.vehicles.find({}, {"_id": 0}).to_list(1000)
+    per_vehicle = []
+    for v in vehicles:
+        refuels = (
+            await db.refuels.find({"vehicle_id": v["id"]}, {"_id": 0})
+            .sort("refuelled_at", 1)
+            .to_list(5000)
+        )
+        total_amount_all = sum(r.get("amount", 0) or 0 for r in refuels)
+        # For km/l & ₹/km we exclude the first fillup because that odometer
+        # marks the START; the first fillup's litres fuelled kms driven BEFORE
+        # we started tracking.
+        if len(refuels) >= 2:
+            first_od = refuels[0]["odometer"]
+            last_od = refuels[-1]["odometer"]
+            total_km = max(0, last_od - first_od)
+            litres_used = sum((r.get("litres", 0) or 0) for r in refuels[1:])
+            amount_used = sum((r.get("amount", 0) or 0) for r in refuels[1:])
+        else:
+            total_km = 0
+            litres_used = 0
+            amount_used = 0
+        total_litres = sum(r.get("litres", 0) or 0 for r in refuels)
+        avg_mileage = round(total_km / litres_used, 2) if litres_used > 0 else None
+        cost_per_km = round(amount_used / total_km, 2) if total_km > 0 else None
+        total_amount = total_amount_all
+        per_vehicle.append({
+            "id": v["id"],
+            "number": v["number"],
+            "name": v["name"],
+            "fuel_type": v.get("fuel_type"),
+            "total_amount": round(total_amount, 2),
+            "total_litres": round(total_litres, 2),
+            "total_km": round(total_km, 2),
+            "avg_mileage": avg_mileage,
+            "cost_per_km": cost_per_km,
+            "refuel_count": len(refuels),
+        })
+    # rankings — worst mileage (lowest km/l among those with mileage)
+    with_mileage = [p for p in per_vehicle if p["avg_mileage"] is not None]
+    worst_vehicle = min(with_mileage, key=lambda p: p["avg_mileage"]) if with_mileage else None
+    best_vehicle = max(with_mileage, key=lambda p: p["avg_mileage"]) if with_mileage else None
+    # daily spend for last 30 days
+    thirty = now - timedelta(days=30)
+    docs = (
+        await db.refuels.find(
+            {"refuelled_at": {"$gte": iso(thirty)}}, {"_id": 0, "amount": 1, "refuelled_at": 1}
+        )
+        .sort("refuelled_at", 1)
+        .to_list(10000)
+    )
+    daily: dict = {}
+    for d in docs:
+        day = d["refuelled_at"][:10]
+        daily[day] = daily.get(day, 0) + (d.get("amount", 0) or 0)
+    daily_series = [{"date": k, "amount": round(v, 2)} for k, v in sorted(daily.items())]
+    # station-wise
+    station_agg: dict = {}
+    all_refuels = await db.refuels.find({}, {"_id": 0, "station": 1, "amount": 1}).to_list(50000)
+    for r in all_refuels:
+        st = (r.get("station") or "Unknown").strip() or "Unknown"
+        station_agg[st] = station_agg.get(st, 0) + (r.get("amount", 0) or 0)
+    station_series = sorted(
+        [{"station": k, "amount": round(v, 2)} for k, v in station_agg.items()],
+        key=lambda x: x["amount"],
+        reverse=True,
+    )[:10]
+    return {
+        "totals": totals,
+        "per_vehicle": per_vehicle,
+        "worst_vehicle": worst_vehicle,
+        "best_vehicle": best_vehicle,
+        "daily_spend": daily_series,
+        "station_spend": station_series,
+    }
+
+
+@api.get("/reports/economy/{vehicle_id}")
+async def economy_trend(vehicle_id: str, user: dict = Depends(get_current_user)):
+    refuels = (
+        await db.refuels.find({"vehicle_id": vehicle_id}, {"_id": 0})
+        .sort("refuelled_at", 1)
+        .to_list(5000)
+    )
+    trend = []
+    prev = None
+    for r in refuels:
+        km = None
+        mileage = None
+        cost_per_km = None
+        if prev is not None:
+            km = r["odometer"] - prev["odometer"]
+            if km > 0 and r.get("litres"):
+                mileage = round(km / r["litres"], 2)
+            if km > 0 and r.get("amount"):
+                cost_per_km = round(r["amount"] / km, 2)
+        trend.append({
+            "date": r["refuelled_at"][:10],
+            "odometer": r["odometer"],
+            "km": km,
+            "mileage": mileage,
+            "cost_per_km": cost_per_km,
+            "amount": r.get("amount"),
+        })
+        prev = r
+    return {"vehicle_id": vehicle_id, "trend": trend}
+
+
+# ---------- Startup ----------
+@app.on_event("startup")
+async def on_start():
+    await db.users.create_index("email", unique=True)
+    await db.users.create_index("id", unique=True)
+    await db.vehicles.create_index("id", unique=True)
+    await db.vehicles.create_index("number", unique=True)
+    await db.refuels.create_index("id", unique=True)
+    await db.refuels.create_index([("vehicle_id", 1), ("refuelled_at", -1)])
+    # seed admin
+    admin_email = os.environ.get("ADMIN_EMAIL", "admin@fueltrack.app").lower()
+    admin_pw = os.environ.get("ADMIN_PASSWORD", "admin123")
+    existing = await db.users.find_one({"email": admin_email})
+    if not existing:
+        await db.users.insert_one({
+            "id": str(uuid.uuid4()),
+            "email": admin_email,
+            "name": "Admin",
+            "role": "admin",
+            "password_hash": hash_password(admin_pw),
+            "created_at": iso(now_utc()),
+        })
+        logger.info("Seeded admin user %s", admin_email)
+    elif not verify_password(admin_pw, existing["password_hash"]):
+        await db.users.update_one(
+            {"email": admin_email},
+            {"$set": {"password_hash": hash_password(admin_pw), "role": "admin"}},
+        )
+        logger.info("Updated admin password hash")
+
+
+@app.on_event("shutdown")
+async def on_stop():
+    client.close()
+
+
+app.include_router(api)
 
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
-
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()
