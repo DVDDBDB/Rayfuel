@@ -37,9 +37,20 @@
 See `/app/memory/test_credentials.md`.
 
 ## Prioritized backlog
-- P1: Vehicle detail page with full history graph & CSV export
-- P1: Migrate NewRefuel vehicle picker from native `<select>` to shadcn `Select` for design consistency
-- P2: Password reset (forgot-password) flow
-- P2: Multi-user drivers per vehicle + driver-wise reports
+- P1: Split server.py into routers (auth / admin / refuels / receipts / reports)
+- P2: Pagination on `/admin/users` and `/admin/password-resets`
+- P2: Family drivers per vehicle + driver-wise leaderboard
 - P2: Fuel price alerts (spike notifications)
 - P3: PWA + offline receipt capture with sync
+
+## Iteration 3 (28 Jul 2026) — Admin, Auth, Reports, Vault
+- ✅ Signup approval flow — new registrations land as `status=pending`, admin approves in Settings → Users
+- ✅ Admin adds users directly (Settings → Users → Add User)
+- ✅ Admin can set any user's password (admin/users/{id}/password)
+- ✅ Change-password self-service (Settings → Account)
+- ✅ Forgot-password flow (Login → /forgot → admin queue in Settings → Password Resets → fulfill/dismiss)
+- ✅ Admin can PUT (edit) any refuel via RefuelEditModal; users can only delete their own; admin can delete any
+- ✅ Date-range picker on Reports with 7D / 30D / 90D / 1Y / YTD / Custom presets
+- ✅ "This Year" tile on Dashboard + `range_total` in report summary
+- ✅ Receipt Vault — upload image at `/refuels/{id}/receipt`, stored in Emergent object storage; ReceiptViewer thumbnail + full-size modal in Refuels & VehicleDetail tables
+- ✅ 100% test agent pass — 20/20 backend pytest, 12/12 Playwright flows
