@@ -1,0 +1,149 @@
+{
+  "theme": "dark-first",
+  "archetype": "ARCHETYPE 2: THE PERFORMANCE PRO x ARCHETYPE 4: SWISS & HIGH-CONTRAST",
+  "emotion_and_vibe": "Command-center focus, tactical minimalism, high-visibility, technical precision. The app feels like the telemetry dashboard of a modern sports car or an elite fleet management tool.",
+  "colors": {
+    "background": {
+      "app": "#0A0A0A",
+      "surface": "#121212",
+      "surface_hover": "#1A1A1A",
+      "surface_active": "#222222"
+    },
+    "border": {
+      "default": "#262626",
+      "focus": "#FF5A1F"
+    },
+    "text": {
+      "primary": "#F5F5F5",
+      "secondary": "#A3A3A3",
+      "muted": "#737373",
+      "inverse": "#0A0A0A"
+    },
+    "brand": {
+      "primary": "#FF5A1F",
+      "primary_hover": "#E04F1A",
+      "primary_muted": "rgba(255, 90, 31, 0.15)"
+    },
+    "semantic": {
+      "success": "#10B981",
+      "success_muted": "rgba(16, 185, 129, 0.15)",
+      "danger": "#EF4444",
+      "danger_muted": "rgba(239, 68, 68, 0.15)",
+      "warning": "#F59E0B",
+      "info": "#3B82F6"
+    },
+    "chart": {
+      "series_1": "#FF5A1F",
+      "series_2": "#3B82F6",
+      "series_3": "#10B981",
+      "grid": "rgba(255,255,255,0.05)",
+      "axis": "#737373"
+    }
+  },
+  "typography": {
+    "fonts": {
+      "heading": "'Cabinet Grotesk', sans-serif",
+      "body": "'Manrope', sans-serif",
+      "mono": "'JetBrains Mono', monospace"
+    },
+    "rules": {
+      "h1": "text-4xl sm:text-5xl font-black tracking-tighter leading-none text-white",
+      "h2": "text-2xl sm:text-3xl font-bold tracking-tight text-white",
+      "h3": "text-xl sm:text-2xl font-bold tracking-tight text-white",
+      "h4": "text-lg sm:text-xl font-semibold tracking-tight text-white",
+      "body": "text-base font-normal leading-relaxed text-[#A3A3A3]",
+      "small": "text-sm font-medium text-[#737373]",
+      "overline": "text-xs font-bold uppercase tracking-[0.2em] text-[#737373]",
+      "data_value": "font-mono text-2xl font-medium tracking-tight text-white",
+      "metric_label": "text-sm font-medium text-[#A3A3A3]"
+    }
+  },
+  "spacing_and_layout": {
+    "philosophy": "Tactical Density. Use the Bento Grid Protocol (MODE B). Every pixel must be utilized, but surfaces must have generous internal padding.",
+    "container": "max-w-7xl mx-auto px-4 sm:px-6 lg:px-8",
+    "padding": {
+      "card": "p-6 sm:p-8",
+      "section": "py-12 sm:py-20"
+    },
+    "grid": {
+      "dashboard": "grid grid-cols-1 md:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-6",
+      "bento_hero": "col-span-full md:col-span-2 lg:col-span-3 row-span-2",
+      "bento_stat": "col-span-1 row-span-1"
+    }
+  },
+  "surfaces_and_borders": {
+    "style": "Grid Borders (The 'Technical' Look)",
+    "rules": {
+      "radius": "rounded-none",
+      "card_surface": "bg-[#121212] border border-[#262626] transition-colors duration-200",
+      "card_hover": "hover:border-[#FF5A1F]/50 hover:bg-[#1A1A1A]",
+      "shadows": "none (Rely on 1px borders and color shifts for elevation)",
+      "glass": "backdrop-blur-xl bg-[#0A0A0A]/80 border-b border-[#262626]"
+    }
+  },
+  "components": {
+    "navigation": "Sticky top nav, glassmorphism (bg-[#0A0A0A]/80 + backdrop-blur-xl), border-b border-[#262626]. Must include Brand Logo, main links, and a primary CTA (New Refuel).",
+    "buttons": {
+      "primary": "bg-[#FF5A1F] text-white font-bold rounded-none px-6 py-3 hover:bg-[#E04F1A] hover:text-white transition-all duration-200 active:scale-[0.98]",
+      "secondary": "bg-[#121212] text-white border border-[#262626] rounded-none px-6 py-3 hover:bg-[#1A1A1A] hover:border-[#FF5A1F]/50 transition-all duration-200",
+      "ghost": "text-[#A3A3A3] hover:text-white hover:bg-[#1A1A1A] rounded-none px-4 py-2 transition-all duration-200"
+    },
+    "inputs": "bg-[#0A0A0A] border border-[#262626] text-white rounded-none focus:border-[#FF5A1F] focus:ring-1 focus:ring-[#FF5A1F] transition-all px-4 py-3 font-mono",
+    "file_upload": "border-2 border-dashed border-[#404040] bg-[#121212] hover:border-[#FF5A1F] hover:bg-[#1A1A1A] transition-all p-12 flex flex-col items-center justify-center cursor-pointer text-center",
+    "tables": "w-full text-left border-collapse. th: uppercase tracking-wider text-xs font-bold text-[#737373] py-4 px-4 border-b border-[#262626]. td: py-4 px-4 border-b border-[#262626] font-mono text-sm",
+    "badges": "px-2 py-1 text-xs font-bold uppercase tracking-wider rounded-none inline-flex items-center gap-1",
+    "charts": "Use Recharts. Minimalist axes (no ticks, subtle lines), desaturated colors, glowing primary lines (drop-shadow). Tooltips must have dark background matching card surface."
+  },
+  "motion_and_interactions": {
+    "hover": "Explicit hover states for all interactive elements. Buttons lift slightly (-translate-y-[1px]) or borders glow.",
+    "transitions": "transition-colors duration-200 ease-in-out, transition-transform duration-200 ease-in-out",
+    "entrance": "Staggered fade-in-up for dashboard cards and list items using Framer Motion (y: 20 -> 0, opacity: 0 -> 1)."
+  },
+  "iconography": {
+    "library": "@phosphor-icons/react",
+    "style": "Duotone or Regular weight. Sharp, technical.",
+    "usage": "Use icons to anchor metrics (e.g., GasPump for refuels, Speedometer for odometer, TrendUp/Down for economy)."
+  },
+  "media_and_images": {
+    "login_hero": {
+      "url": "https://images.unsplash.com/photo-1580654712603-eb43273aff33?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1OTV8MHwxfHNlYXJjaHwxfHxtb2Rlcm4lMjBzcG9ydCUyMGNhciUyMG5pZ2h0fGVufDB8fHx8MTc4NTIyNzI3M3ww&ixlib=rb-4.1.0&q=85",
+      "description": "Blue modern sport car on black background. Use as a moody background for the login/register split screen, with a heavy bg-black/60 overlay."
+    },
+    "empty_state_dashboard": {
+      "url": "https://images.pexels.com/photos/27141316/pexels-photo-27141316.jpeg",
+      "description": "Close-up of a digital interface. Use as a muted, low-opacity background behind a 'No Data Yet' CTA."
+    },
+    "receipt_scan_banner": {
+      "url": "https://images.unsplash.com/photo-1695561324569-5e47c76dc0a3?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzNDR8MHwxfHNlYXJjaHwxfHxnYXMlMjBzdGF0aW9uJTIwbmVvbiUyMG5pZ2h0fGVufDB8fHx8MTc4NTIyNzI3M3ww&ixlib=rb-4.1.0&q=85",
+      "description": "Gas station at night with no people around. Excellent moody header image for the 'New Refuel Entry' page."
+    }
+  },
+  "specific_screens": {
+    "login_register": "Split screen layout. Left: Brand messaging, typography-heavy, login form. Right: `login_hero` image covering the full height with a subtle gradient overlay.",
+    "dashboard": "Bento Grid (Mode B). Top row: 3-4 key metrics (Total Spent, Worst Vehicle, Best Economy). Second row: Large main chart (Spend Trend) spanning 2-3 columns, and a 'Recent Refuels' list spanning 1 column.",
+    "receipt_upload": "A dedicated focused view. Large dashed dropzone for the receipt image. Once uploaded, a split view: Image preview on the left, OCR extracting data and populating the form fields on the right. Highlight auto-filled fields with a subtle primary color border.",
+    "reports": "Data-heavy view. Full width tables and multiple chart cards. Emphasize the 'Most poorly run vehicle' in a dedicated prominent card using the danger semantic color.",
+    "vehicles_list": "Admin view. Clean table layout with 'Add Vehicle' action. Show initial odometer and fuel type as badges."
+  },
+  "accessibility_and_testing": {
+    "contrast": "Ensure text meets WCAG AA standards against the dark backgrounds. Use APCA calculator for critical text. Ensure text shadow is used over image backgrounds.",
+    "testing": "All interactive elements MUST include `data-testid` attribute (kebab-case, role-based). e.g., `data-testid=\"upload-receipt-button\"`, `data-testid=\"vehicle-select-dropdown\"`.",
+    "focus": "Focus states must use the primary brand color (#FF5A1F) with a ring offset matching the background (#0A0A0A)."
+  },
+  "UNIVERSAL_GUIDELINES_FOR_MAIN_AGENT": [
+    "You tend to converge toward generic, 'on distribution' outputs. In frontend design, this creates what users call the 'AI slop' aesthetic. Avoid this: make creative, distinctive frontends that surprise and delight.",
+    "Create depth through layered design elements with z-index hierarchy, but in this specific app, rely on sharp 1px borders and color shifts rather than soft shadows.",
+    "Use glass-morphism effects with backdrop filters (12-24px blur) for sticky headers and overlays.",
+    "You MUST NOT apply universal transition. Eg: `transition: all`. Always add transitions for specific interactive elements like button, input excluding transforms.",
+    "You MUST NOT center align the app container, ie do not add `.App { text-align: center; }` in the css file. This disrupts the human natural reading flow of text.",
+    "Always use modern button styles like pill-shaped, or sharp button with interaction animations & color relevant to the app style. (For this app, use sharp, 0px radius buttons).",
+    "NEVER: use AI assistant Emoji characters like 🤖🧠💭💡🔮🎯 etc for icons. Use Phosphor Icons.",
+    "Every interaction needs micro-animations - hover states, transitions, parallax effects, and entrance animations. Static = dead.",
+    "Use 2-3x more spacing than feels comfortable. Cramped designs look cheap.",
+    "Subtle grain textures, noise overlays, custom cursors, selection states, and loading animations: separates good from extraordinary.",
+    "Use `sonner` for toasts. Sonner component are located in `/app/frontend/src/components/ui/sonner.js`.",
+    "Use the exact Font families mentioned. Import via Google Fonts in index.css if necessary.",
+    "All Shadcn UI components must be customized to strip the default 'Vercel-look'. Remove default rounded borders (make them sharp), use the specific dark palette.",
+    "Do NOT use pure #000000 unless specified; use #0A0A0A for app bg."
+  ]
+}
