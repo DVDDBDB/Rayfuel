@@ -186,7 +186,7 @@ class LoginIn(BaseModel):
 class VehicleIn(BaseModel):
     number: str
     name: str
-    fuel_type: Literal["Petrol", "Diesel", "CNG", "EV"] = "Petrol"
+    fuel_type: Literal["Petrol", "Diesel", "CNG", "EV", "CNG+Petrol"] = "Petrol"
     initial_odometer: float = 0
 
 
@@ -474,6 +474,43 @@ async def delete_vehicle(vid: str, admin: dict = Depends(require_admin)):
         raise HTTPException(404, "Vehicle not found")
     await db.refuels.delete_many({"vehicle_id": vid})
     return {"ok": True}
+
+
+# ---------- Fuel Prices (Ahmedabad defaults) ----------
+DEFAULT_FUEL_PRICES = {
+    "Petrol": 96.63,
+    "Diesel": 92.15,
+    "CNG": 79.21,
+    "EV": 0.0,  # cost per km / not per litre; keep 0 for now
+}
+
+
+@api.get("/settings/fuel-prices")
+async def get_fuel_prices(user: dict = Depends(get_current_user)):
+    doc = await db.settings.find_one({"key": "fuel_prices"}, {"_id": 0})
+    prices = (doc or {}).get("value") or DEFAULT_FUEL_PRICES
+    return {"city": (doc or {}).get("city", "Ahmedabad"), "prices": prices, "updated_at": (doc or {}).get("updated_at")}
+
+
+class FuelPricesIn(BaseModel):
+    prices: dict
+    city: Optional[str] = "Ahmedabad"
+
+
+@api.put("/settings/fuel-prices")
+async def set_fuel_prices(data: FuelPricesIn, admin: dict = Depends(require_admin)):
+    clean = {}
+    for k, v in (data.prices or {}).items():
+        try:
+            clean[str(k)] = float(v)
+        except (TypeError, ValueError):
+            continue
+    await db.settings.update_one(
+        {"key": "fuel_prices"},
+        {"$set": {"key": "fuel_prices", "value": clean, "city": data.city or "Ahmedabad", "updated_at": iso(now_utc()), "updated_by": admin["id"]}},
+        upsert=True,
+    )
+    return {"ok": True, "prices": clean}
 
 
 # ---------- Refuels ----------
@@ -933,6 +970,15 @@ async def on_start():
     await db.refuels.create_index([("vehicle_id", 1), ("refuelled_at", -1)])
     await db.password_resets.create_index("id", unique=True)
     await db.password_resets.create_index("email")
+    await db.settings.create_index("key", unique=True)
+    # seed default fuel prices
+    if not await db.settings.find_one({"key": "fuel_prices"}):
+        await db.settings.insert_one({
+            "key": "fuel_prices",
+            "value": DEFAULT_FUEL_PRICES,
+            "city": "Ahmedabad",
+            "updated_at": iso(now_utc()),
+        })
     # backfill status="active" on any legacy user missing it
     await db.users.update_many({"status": {"$exists": False}}, {"$set": {"status": "active"}})
     # init object storage (best-effort)

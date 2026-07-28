@@ -3,7 +3,7 @@ import { api, formatApiError } from "@/lib/api";
 import { X, Loader2, Save } from "lucide-react";
 import { toast } from "sonner";
 
-const FUEL_TYPES = ["Petrol", "Diesel", "CNG", "EV"];
+const FUEL_TYPES = ["Petrol", "Diesel", "CNG", "EV", "CNG+Petrol"];
 
 export default function RefuelEditModal({ open, onClose, refuel, vehicles, onSaved }) {
   const [form, setForm] = useState(null);

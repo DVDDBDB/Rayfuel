@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api, formatApiError } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import {
-  Users, KeyRound, UserPlus, Shield, ShieldOff, Trash2, Check, X, Loader2, RefreshCw, Mail, Lock,
+  Users, KeyRound, UserPlus, Shield, ShieldOff, Trash2, Check, X, Loader2, RefreshCw, Mail, Lock, Fuel,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -33,6 +33,9 @@ export default function Settings() {
             <TabBtn active={tab === "resets"} onClick={() => setTab("resets")} testid="settings-tab-resets">
               <KeyRound size={14} /> Password Resets
             </TabBtn>
+            <TabBtn active={tab === "prices"} onClick={() => setTab("prices")} testid="settings-tab-prices">
+              <Fuel size={14} /> Fuel Prices
+            </TabBtn>
           </>
         )}
       </div>
@@ -40,6 +43,7 @@ export default function Settings() {
       {tab === "account" && <AccountPanel />}
       {tab === "users" && isAdmin && <UsersPanel />}
       {tab === "resets" && isAdmin && <ResetsPanel />}
+      {tab === "prices" && isAdmin && <FuelPricesPanel />}
     </div>
   );
 }
@@ -406,8 +410,106 @@ function ResetsPanel() {
   );
 }
 
-function FormInput({ label, value, onChange, type = "text", required, placeholder, testid }) {
+function FuelPricesPanel() {
+  const [prices, setPrices] = useState({});
+  const [city, setCity] = useState("Ahmedabad");
+  const [updatedAt, setUpdatedAt] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const { data } = await api.get("/settings/fuel-prices");
+      setPrices(data.prices || {});
+      setCity(data.city || "Ahmedabad");
+      setUpdatedAt(data.updated_at);
+    } finally { setLoading(false); }
+  };
+  useEffect(() => { load(); }, []);
+
+  const setPrice = (k, v) => setPrices((p) => ({ ...p, [k]: v }));
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      const payload = {};
+      for (const [k, v] of Object.entries(prices)) {
+        const n = Number(v);
+        if (!isNaN(n)) payload[k] = n;
+      }
+      await api.put("/settings/fuel-prices", { prices: payload, city });
+      toast.success("Fuel prices updated");
+      load();
+    } catch (e) { toast.error(formatApiError(e)); } finally { setSaving(false); }
+  };
+
+  if (loading) return <div className="text-[#737373]">Loading…</div>;
+
+  const keys = ["Petrol", "Diesel", "CNG", "EV"];
+
   return (
+    <div className="space-y-6">
+      <div className="flex items-end justify-between flex-wrap gap-3">
+        <div>
+          <p className="ft-overline">PREVAILING RATES</p>
+          <h3 className="font-display text-2xl font-bold tracking-tight mt-1">Fuel prices auto-fill</h3>
+          <p className="text-[#A3A3A3] text-sm mt-1">
+            Used to pre-fill the rate on New Refuel when the receipt doesn't tell us. Update these when pump prices change.
+          </p>
+        </div>
+        {updatedAt && (
+          <div className="text-xs text-[#737373] font-mono">Updated {updatedAt.slice(0, 16).replace("T", " ")}</div>
+        )}
+      </div>
+
+      <div className="ft-card p-6 space-y-5" data-testid="fuel-prices-panel">
+        <div>
+          <label className="ft-overline block mb-2">City</label>
+          <input
+            value={city}
+            onChange={(e) => setCity(e.target.value)}
+            className="w-full max-w-xs bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] transition-colors"
+            data-testid="fp-city"
+          />
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {keys.map((k) => (
+            <div key={k}>
+              <label className="ft-overline block mb-2 flex items-center gap-2">
+                <Fuel size={12} className="text-[#FF5A1F]" /> {k}
+              </label>
+              <div className="relative">
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[#737373] font-mono">₹</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={prices[k] ?? ""}
+                  onChange={(e) => setPrice(k, e.target.value)}
+                  className="w-full bg-[#0A0A0A] border border-[#262626] pl-8 pr-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] transition-colors"
+                  data-testid={`fp-${k.toLowerCase()}`}
+                />
+              </div>
+              <p className="text-xs text-[#737373] mt-1">per litre</p>
+            </div>
+          ))}
+        </div>
+        <div className="flex justify-end pt-2 border-t border-[#262626]">
+          <button
+            onClick={save}
+            disabled={saving}
+            className="bg-[#FF5A1F] text-black px-6 py-3 font-bold inline-flex items-center gap-2 hover:bg-[#E04F1A] transition-colors disabled:opacity-60"
+            data-testid="fp-save"
+          >
+            {saving ? <Loader2 size={16} className="animate-spin" /> : <Fuel size={16} />} Save Prices
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function FormInput({ label, value, onChange, type = "text", required, placeholder, testid }) {  return (
     <div>
       <label className="ft-overline block mb-2">{label}</label>
       <input

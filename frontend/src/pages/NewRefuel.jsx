@@ -1,42 +1,68 @@
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useState, useRef, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, formatApiError } from "@/lib/api";
-import { Upload, ScanLine, Loader2, Sparkles, CheckCircle2, CloudOff } from "lucide-react";
+import {
+  Camera, ImagePlus, ScanLine, Loader2, Sparkles, CheckCircle2,
+  CloudOff, X, ChevronDown, ChevronUp, Fuel,
+} from "lucide-react";
 import { toast } from "sonner";
 import { enqueueRefuel } from "@/lib/offlineQueue";
 
 const RECEIPT_BANNER = "https://images.unsplash.com/photo-1695561324569-5e47c76dc0a3?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzNDR8MHwxfHNlYXJjaHwxfHxnYXMlMjBzdGF0aW9uJTIwbmVvbiUyMG5pZ2h0fGVufDB8fHx8MTc4NTIyNzI3M3ww&ixlib=rb-4.1.0&q=85";
 
-const FUEL_TYPES = ["Petrol", "Diesel", "CNG", "EV"];
+const single = (ft) => ["Petrol", "Diesel", "CNG", "EV"].includes(ft);
 
 export default function NewRefuel() {
   const nav = useNavigate();
   const [vehicles, setVehicles] = useState([]);
+  const [prices, setPrices] = useState({});
+  const [priceCity, setPriceCity] = useState("Ahmedabad");
   const [file, setFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState(null);
   const [scanning, setScanning] = useState(false);
   const [saving, setSaving] = useState(false);
   const [autoFilled, setAutoFilled] = useState({});
+  const [rateSource, setRateSource] = useState("auto"); // 'auto' | 'ocr' | 'manual'
   const [online, setOnline] = useState(navigator.onLine);
-  const fileRef = useRef(null);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const cameraRef = useRef(null);
+  const galleryRef = useRef(null);
+
   const [form, setForm] = useState({
     vehicle_id: "",
     odometer: "",
-    litres: "",
-    rate: "",
     amount: "",
+    rate: "",
+    litres: "",
     station: "",
     fuel_type: "",
     refuelled_at: new Date().toISOString().slice(0, 16),
     notes: "",
   });
 
+  const selectedVehicle = useMemo(
+    () => vehicles.find((v) => v.id === form.vehicle_id),
+    [vehicles, form.vehicle_id]
+  );
+  const dualFuel = selectedVehicle && selectedVehicle.fuel_type === "CNG+Petrol";
+  const isEV = form.fuel_type === "EV" || (selectedVehicle && selectedVehicle.fuel_type === "EV");
+
+  // Load vehicles + prices
   useEffect(() => {
     (async () => {
       try {
-        const { data } = await api.get("/vehicles");
-        setVehicles(data);
-        if (data[0]) setForm((f) => ({ ...f, vehicle_id: data[0].id, fuel_type: data[0].fuel_type }));
+        const [v, p] = await Promise.all([
+          api.get("/vehicles"),
+          api.get("/settings/fuel-prices"),
+        ]);
+        setVehicles(v.data);
+        setPrices(p.data.prices || {});
+        setPriceCity(p.data.city || "Ahmedabad");
+        if (v.data[0]) {
+          const first = v.data[0];
+          const ft = single(first.fuel_type) ? first.fuel_type : "Petrol";
+          setForm((f) => ({ ...f, vehicle_id: first.id, fuel_type: ft }));
+        }
       } catch (e) {
         toast.error(formatApiError(e));
       }
@@ -51,21 +77,41 @@ export default function NewRefuel() {
     };
   }, []);
 
+  // Auto-fill rate from prevailing prices whenever fuel_type or prices change
+  // (unless the user manually edited it or OCR set it)
+  useEffect(() => {
+    if (!form.fuel_type) return;
+    if (rateSource === "manual" || rateSource === "ocr") return;
+    const p = prices[form.fuel_type];
+    if (p && p > 0) {
+      setForm((f) => ({ ...f, rate: String(p) }));
+    }
+  }, [form.fuel_type, prices, rateSource]);
+
+  // Auto-compute litres from amount ÷ rate
+  useEffect(() => {
+    const a = parseFloat(form.amount);
+    const r = parseFloat(form.rate);
+    if (!isNaN(a) && !isNaN(r) && r > 0) {
+      const l = (a / r).toFixed(2);
+      setForm((f) => (f.litres === l ? f : { ...f, litres: l }));
+    }
+  }, [form.amount, form.rate]);
+
   const onPickFile = (f) => {
     if (!f) return;
     setFile(f);
     setPreviewUrl(URL.createObjectURL(f));
+    // If the receipt is picked, offer OCR right away when online
+    if (navigator.onLine) {
+      // slight delay to let preview render, but not auto-scan by default
+      // user still clicks the scan button
+    }
   };
 
   const runOcr = async () => {
-    if (!file) {
-      toast.error("Upload a receipt image first");
-      return;
-    }
-    if (!navigator.onLine) {
-      toast.error("Scanning needs internet — fill fields manually and we'll save the entry offline.");
-      return;
-    }
+    if (!file) return toast.error("Add a receipt image first");
+    if (!navigator.onLine) return toast.error("Scanning needs internet. Fill fields manually.");
     setScanning(true);
     const fd = new FormData();
     fd.append("file", file);
@@ -74,31 +120,21 @@ export default function NewRefuel() {
       const patch = {};
       const filled = {};
       if (data.amount) { patch.amount = String(data.amount); filled.amount = true; }
-      if (data.rate) { patch.rate = String(data.rate); filled.rate = true; }
-      if (data.litres) { patch.litres = String(data.litres); filled.litres = true; }
+      if (data.rate) { patch.rate = String(data.rate); filled.rate = true; setRateSource("ocr"); }
       if (data.station) { patch.station = data.station; filled.station = true; }
-      if (data.fuel_type) { patch.fuel_type = data.fuel_type; filled.fuel_type = true; }
+      if (data.fuel_type && (single(data.fuel_type) || data.fuel_type === "Petrol" || data.fuel_type === "CNG")) {
+        // Only accept OCR fuel_type if the vehicle actually supports it
+        if (!selectedVehicle || selectedVehicle.fuel_type === data.fuel_type || dualFuel) {
+          patch.fuel_type = data.fuel_type; filled.fuel_type = true;
+        }
+      }
       if (data.refuelled_at) {
         const dt = data.refuelled_at.length >= 16 ? data.refuelled_at.slice(0, 16) : data.refuelled_at;
-        patch.refuelled_at = dt;
-        filled.refuelled_at = true;
-      }
-      const a = parseFloat(patch.amount || form.amount);
-      const r = parseFloat(patch.rate || form.rate);
-      const l = parseFloat(patch.litres || form.litres);
-      if (!isNaN(a) && !isNaN(r) && (isNaN(l) || !patch.litres)) {
-        patch.litres = (a / r).toFixed(2);
-        filled.litres = true;
-      } else if (!isNaN(a) && !isNaN(l) && (isNaN(r) || !patch.rate)) {
-        patch.rate = (a / l).toFixed(2);
-        filled.rate = true;
-      } else if (!isNaN(r) && !isNaN(l) && (isNaN(a) || !patch.amount)) {
-        patch.amount = (r * l).toFixed(2);
-        filled.amount = true;
+        patch.refuelled_at = dt; filled.refuelled_at = true;
       }
       setForm((f) => ({ ...f, ...patch }));
       setAutoFilled(filled);
-      toast.success("Receipt scanned — verify fields below");
+      toast.success("Receipt scanned · verify fields below");
     } catch (e) {
       toast.error(formatApiError(e));
     } finally {
@@ -109,8 +145,8 @@ export default function NewRefuel() {
   const buildPayload = () => ({
     vehicle_id: form.vehicle_id,
     odometer: Number(form.odometer),
-    litres: Number(form.litres),
-    rate: Number(form.rate),
+    litres: Number(form.litres) || 0,
+    rate: Number(form.rate) || 0,
     amount: Number(form.amount),
     station: form.station || null,
     fuel_type: form.fuel_type || null,
@@ -121,25 +157,26 @@ export default function NewRefuel() {
   const submit = async (e) => {
     e.preventDefault();
     if (!form.vehicle_id) return toast.error("Select a vehicle");
+    if (!form.amount) return toast.error("Enter the total amount paid");
+    if (!form.odometer) return toast.error("Enter the odometer reading");
     setSaving(true);
     const payload = buildPayload();
     if (!navigator.onLine) {
       enqueueRefuel(payload);
-      toast.success("You're offline — refuel queued. It will sync automatically.");
+      toast.success("You're offline — refuel queued. Sync happens automatically.");
       setSaving(false);
       nav("/refuels");
       return;
     }
     try {
       const { data: created } = await api.post("/refuels", payload);
-      // upload receipt if a file is selected
       if (file && created?.id) {
         try {
           const fd = new FormData();
           fd.append("file", file);
           await api.post(`/refuels/${created.id}/receipt`, fd, { headers: { "Content-Type": "multipart/form-data" } });
         } catch (up) {
-          toast.error("Refuel saved but receipt upload failed: " + formatApiError(up));
+          toast.error("Refuel saved but receipt upload failed");
         }
       }
       toast.success("Refuel logged");
@@ -164,75 +201,106 @@ export default function NewRefuel() {
         <img src={RECEIPT_BANNER} alt="" className="absolute inset-0 w-full h-full object-cover opacity-30" />
         <div className="absolute inset-0 bg-gradient-to-r from-[#0A0A0A] via-[#0A0A0A]/70 to-transparent" />
         <div className="relative p-8 sm:p-12">
-          <p className="ft-overline text-[#FF5A1F] mb-2">SCAN · VERIFY · SAVE</p>
+          <p className="ft-overline text-[#FF5A1F] mb-2">SNAP · VERIFY · SAVE</p>
           <h1 className="font-display text-4xl sm:text-5xl font-black tracking-tighter leading-none">New Refuel</h1>
           <p className="mt-3 text-[#A3A3A3] max-w-xl">
-            Upload a photo of your pump receipt — Gemini reads amount, rate & litres. Add your odometer & vehicle, we compute the rest.
+            Snap the receipt or pick a photo — Gemini reads the amount, rate & litres. Add the odometer, we handle the maths.
           </p>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Left: upload + preview */}
-        <div className="ft-card p-6">
-          <p className="ft-overline mb-4">1 · RECEIPT SCAN <span className="text-[#FF5A1F]">(OPTIONAL)</span></p>
+      <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+        {/* LEFT — Receipt capture */}
+        <div className="ft-card p-6 lg:col-span-2">
+          <p className="ft-overline mb-4">1 · RECEIPT</p>
           {!online && (
             <div className="mb-4 border border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B] text-sm p-3 flex items-center gap-2" data-testid="offline-banner">
               <CloudOff size={16} />
-              You're offline. Scanning is disabled — fill fields manually. The refuel will queue and sync automatically once you're back online.
+              Offline — scanning is disabled. Fill manually, we'll sync later.
             </div>
           )}
+
           {!previewUrl ? (
-            <label
-              className="border-2 border-dashed border-[#404040] bg-[#0A0A0A] hover:border-[#FF5A1F] transition-colors duration-200 p-10 flex flex-col items-center justify-center cursor-pointer text-center"
-              data-testid="receipt-dropzone"
-            >
-              <Upload size={40} className="text-[#FF5A1F]" />
-              <p className="mt-4 font-display text-xl font-bold">Drop your receipt image</p>
-              <p className="text-[#737373] text-sm mt-1">PNG, JPG or WEBP · max 8MB</p>
+            <div className="space-y-3">
+              <button
+                type="button"
+                onClick={() => cameraRef.current?.click()}
+                disabled={!online}
+                className="w-full bg-[#FF5A1F] text-black px-4 py-6 font-bold inline-flex items-center justify-center gap-3 hover:bg-[#E04F1A] transition-colors duration-200 disabled:opacity-60"
+                data-testid="take-photo-button"
+              >
+                <Camera size={22} /> Take Photo
+              </button>
+              <button
+                type="button"
+                onClick={() => galleryRef.current?.click()}
+                className="w-full border border-[#262626] text-white px-4 py-6 font-bold inline-flex items-center justify-center gap-3 hover:border-[#FF5A1F] hover:bg-[#1A1A1A] transition-colors duration-200"
+                data-testid="choose-photo-button"
+              >
+                <ImagePlus size={22} /> Choose from Photos
+              </button>
+              <p className="text-xs text-[#737373] text-center mt-2 flex items-center justify-center gap-2">
+                <Sparkles size={12} className="text-[#FF5A1F]" /> Optional — you can skip and enter details manually below.
+              </p>
+
               <input
-                ref={fileRef}
+                ref={cameraRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
+                className="hidden"
+                onChange={(e) => onPickFile(e.target.files?.[0])}
+                data-testid="camera-input"
+              />
+              <input
+                ref={galleryRef}
                 type="file"
                 accept="image/png,image/jpeg,image/webp"
                 className="hidden"
                 onChange={(e) => onPickFile(e.target.files?.[0])}
-                data-testid="receipt-file-input"
+                data-testid="gallery-input"
               />
-            </label>
+            </div>
           ) : (
             <div className="space-y-4">
               <div className="border border-[#262626] bg-[#0A0A0A] p-2">
-                <img src={previewUrl} alt="Receipt preview" className="max-h-80 mx-auto" data-testid="receipt-preview" />
+                <img src={previewUrl} alt="Receipt preview" className="max-h-72 mx-auto" data-testid="receipt-preview" />
               </div>
-              <div className="flex gap-3 flex-wrap">
+              <div className="flex gap-2 flex-wrap">
                 <button
                   onClick={runOcr}
                   disabled={scanning || !online}
-                  className="bg-[#FF5A1F] text-black px-5 py-3 font-bold inline-flex items-center gap-2 hover:bg-[#E04F1A] transition-colors duration-200 disabled:opacity-60"
+                  className="flex-1 bg-[#FF5A1F] text-black px-4 py-3 font-bold inline-flex items-center justify-center gap-2 hover:bg-[#E04F1A] transition-colors duration-200 disabled:opacity-60"
                   data-testid="scan-receipt-button"
                 >
                   {scanning ? <Loader2 size={16} className="animate-spin" /> : <ScanLine size={16} />}
                   {scanning ? "Scanning…" : "Scan with AI"}
                 </button>
                 <button
-                  onClick={() => { setFile(null); setPreviewUrl(null); setAutoFilled({}); if (fileRef.current) fileRef.current.value = ""; }}
-                  className="border border-[#262626] px-5 py-3 hover:bg-[#1A1A1A] text-[#A3A3A3] hover:text-white transition-colors duration-200"
+                  onClick={() => {
+                    setFile(null); setPreviewUrl(null); setAutoFilled({});
+                    if (cameraRef.current) cameraRef.current.value = "";
+                    if (galleryRef.current) galleryRef.current.value = "";
+                  }}
+                  className="border border-[#262626] px-4 py-3 hover:bg-[#1A1A1A] text-[#A3A3A3] hover:text-white transition-colors duration-200"
                   data-testid="clear-receipt-button"
                 >
-                  Clear
+                  <X size={16} />
                 </button>
               </div>
-              <p className="text-xs text-[#737373] flex items-center gap-2">
-                <Sparkles size={12} className="text-[#FF5A1F]" /> Powered by Gemini 3 Flash · fields marked with a spark were auto-filled — verify before saving.
+              <p className="text-xs text-[#737373] flex items-start gap-2">
+                <Sparkles size={12} className="text-[#FF5A1F] mt-0.5 shrink-0" />
+                <span>The receipt is saved to your vault. Fields marked with a spark below were auto-filled — verify before saving.</span>
               </p>
             </div>
           )}
         </div>
 
-        {/* Right: form */}
-        <form onSubmit={submit} className="ft-card p-6 space-y-4" data-testid="refuel-form">
-          <p className="ft-overline mb-2">2 · REFUEL DETAILS</p>
+        {/* RIGHT — Form */}
+        <form onSubmit={submit} className="ft-card p-6 lg:col-span-3 space-y-5" data-testid="refuel-form">
+          <p className="ft-overline">2 · REFUEL DETAILS</p>
 
+          {/* Vehicle picker (big) */}
           <div>
             <label className="ft-overline block mb-2">Vehicle</label>
             <select
@@ -240,14 +308,19 @@ export default function NewRefuel() {
               value={form.vehicle_id}
               onChange={(e) => {
                 const v = vehicles.find((x) => x.id === e.target.value);
-                setForm({ ...form, vehicle_id: e.target.value, fuel_type: v?.fuel_type || form.fuel_type });
+                let ft = form.fuel_type;
+                if (v) {
+                  ft = single(v.fuel_type) ? v.fuel_type : "Petrol";
+                }
+                setRateSource("auto");
+                setForm({ ...form, vehicle_id: e.target.value, fuel_type: ft });
               }}
               className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] transition-colors duration-200"
               data-testid="refuel-vehicle-select"
             >
               <option value="">Select vehicle…</option>
               {vehicles.map((v) => (
-                <option key={v.id} value={v.id}>{v.number} · {v.name} ({v.fuel_type})</option>
+                <option key={v.id} value={v.id}>{`${v.number} — ${v.name} (${v.fuel_type})`}</option>
               ))}
             </select>
             {vehicles.length === 0 && (
@@ -255,51 +328,165 @@ export default function NewRefuel() {
             )}
           </div>
 
-          <div className="grid grid-cols-2 gap-4">
-            <Field label="Odometer (km)" testid="refuel-odometer-input" value={form.odometer} onChange={(v) => setForm({ ...form, odometer: v })} type="number" step="0.01" required />
-            <Field label="Date & Time" testid="refuel-datetime-input" value={form.refuelled_at} onChange={(v) => setForm({ ...form, refuelled_at: v })} type="datetime-local" filled={autoFilled.refuelled_at} required />
-          </div>
-
-          <div className="grid grid-cols-3 gap-4">
-            <Field label="Litres" testid="refuel-litres-input" value={form.litres} onChange={(v) => setForm({ ...form, litres: v })} type="number" step="0.01" filled={autoFilled.litres} required />
-            <Field label="Rate ₹/L" testid="refuel-rate-input" value={form.rate} onChange={(v) => setForm({ ...form, rate: v })} type="number" step="0.01" filled={autoFilled.rate} required />
-            <Field label="Amount ₹" testid="refuel-amount-input" value={form.amount} onChange={(v) => setForm({ ...form, amount: v })} type="number" step="0.01" filled={autoFilled.amount} required />
-          </div>
-
-          <div className="grid grid-cols-2 gap-4">
-            <Field label="Station" testid="refuel-station-input" value={form.station} onChange={(v) => setForm({ ...form, station: v })} filled={autoFilled.station} placeholder="e.g. IOCL Whitefield" />
+          {/* Fuel type: only visible for dual-fuel vehicles */}
+          {dualFuel && (
             <div>
-              <label className="ft-overline block mb-2">Fuel Type {autoFilled.fuel_type && <span className="text-[#FF5A1F]">•</span>}</label>
-              <select
-                value={form.fuel_type}
-                onChange={(e) => setForm({ ...form, fuel_type: e.target.value })}
-                className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] transition-colors duration-200"
-                data-testid="refuel-fueltype-select"
-              >
-                <option value="">—</option>
-                {FUEL_TYPES.map((f) => (<option key={f}>{f}</option>))}
-              </select>
+              <label className="ft-overline block mb-2 flex items-center gap-2">
+                <Fuel size={12} className="text-[#FF5A1F]" /> Fuel for this fill-up
+              </label>
+              <div className="flex gap-2" data-testid="dual-fuel-picker">
+                {["Petrol", "CNG"].map((ft) => (
+                  <button
+                    type="button"
+                    key={ft}
+                    onClick={() => { setRateSource("auto"); setForm({ ...form, fuel_type: ft }); }}
+                    className={`px-4 py-3 border font-bold transition-colors duration-200 flex-1 ${
+                      form.fuel_type === ft
+                        ? "bg-[#FF5A1F] text-black border-[#FF5A1F]"
+                        : "border-[#262626] text-[#A3A3A3] hover:border-[#FF5A1F] hover:text-white"
+                    }`}
+                    data-testid={`dual-fuel-${ft}`}
+                  >
+                    {ft} · ₹{prices[ft] || "?"}
+                  </button>
+                ))}
+              </div>
+              <p className="text-xs text-[#737373] mt-2">This vehicle runs on both — pick which one you filled.</p>
             </div>
-          </div>
+          )}
 
-          <div>
-            <label className="ft-overline block mb-2">Notes</label>
-            <textarea
-              rows={2}
-              value={form.notes}
-              onChange={(e) => setForm({ ...form, notes: e.target.value })}
-              className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] transition-colors duration-200"
-              data-testid="refuel-notes-input"
+          {/* Fuel type note for single-fuel */}
+          {!dualFuel && selectedVehicle && (
+            <div className="text-xs text-[#A3A3A3] font-mono border border-[#262626] px-3 py-2 inline-flex items-center gap-2" data-testid="locked-fuel-type">
+              <Fuel size={12} className="text-[#FF5A1F]" />
+              Fuel: <span className="text-white">{form.fuel_type || selectedVehicle.fuel_type}</span> <span className="text-[#737373]">· locked to vehicle</span>
+            </div>
+          )}
+
+          {/* Odometer + Date & Time */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <Field
+              label="Odometer (km)"
+              testid="refuel-odometer-input"
+              value={form.odometer}
+              onChange={(v) => setForm({ ...form, odometer: v })}
+              type="number"
+              step="0.01"
+              required
+              placeholder="e.g. 45820"
+            />
+            <Field
+              label="Date & Time"
+              testid="refuel-datetime-input"
+              value={form.refuelled_at}
+              onChange={(v) => setForm({ ...form, refuelled_at: v })}
+              type="datetime-local"
+              filled={autoFilled.refuelled_at}
+              required
             />
           </div>
+
+          {/* Total Amount */}
+          <div>
+            <label className="ft-overline block mb-2">
+              Total Amount Paid (₹) {autoFilled.amount && <span className="text-[#FF5A1F]">•</span>}
+            </label>
+            <input
+              type="number"
+              step="0.01"
+              required
+              value={form.amount}
+              onChange={(e) => setForm({ ...form, amount: e.target.value })}
+              placeholder="e.g. 2500"
+              className={`w-full bg-[#0A0A0A] border px-4 py-4 font-mono text-white text-2xl focus:outline-none focus:border-[#FF5A1F] transition-colors duration-200 ${autoFilled.amount ? "border-[#FF5A1F]/60" : "border-[#262626]"}`}
+              data-testid="refuel-amount-input"
+            />
+          </div>
+
+          {/* Rate + Litres summary (auto-filled but editable) */}
+          {!isEV && (
+            <div className="border border-[#262626] bg-[#0A0A0A]/60 p-4 space-y-3">
+              <button
+                type="button"
+                onClick={() => setShowAdvanced((s) => !s)}
+                className="w-full flex items-center justify-between text-left"
+                data-testid="toggle-advanced"
+              >
+                <div>
+                  <p className="ft-overline mb-1">RATE & LITRES</p>
+                  <p className="text-[#A3A3A3] text-sm">
+                    {rateSource === "manual" ? "Manual" : rateSource === "ocr" ? "From receipt" : `Auto · ${priceCity} rate`}
+                    {" · "}
+                    <span className="font-mono">₹{form.rate || "?"}/L</span>
+                    {" → "}
+                    <span className="font-mono text-white">{form.litres || "?"} L</span>
+                  </p>
+                </div>
+                {showAdvanced ? <ChevronUp size={16} className="text-[#737373]" /> : <ChevronDown size={16} className="text-[#737373]" />}
+              </button>
+              {showAdvanced && (
+                <div className="grid grid-cols-2 gap-4 pt-3 border-t border-[#262626]">
+                  <div>
+                    <label className="ft-overline block mb-2">Rate ₹/L</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={form.rate}
+                      onChange={(e) => { setRateSource("manual"); setForm({ ...form, rate: e.target.value }); }}
+                      className={`w-full bg-[#0A0A0A] border px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] transition-colors duration-200 ${autoFilled.rate ? "border-[#FF5A1F]/60" : "border-[#262626]"}`}
+                      data-testid="refuel-rate-input"
+                    />
+                    <p className="text-xs text-[#737373] mt-1">
+                      Prevailing {form.fuel_type || "Petrol"} in {priceCity}: ₹{prices[form.fuel_type] || "?"}/L
+                    </p>
+                  </div>
+                  <div>
+                    <label className="ft-overline block mb-2">Litres (computed)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={form.litres}
+                      onChange={(e) => setForm({ ...form, litres: e.target.value })}
+                      className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] transition-colors duration-200"
+                      data-testid="refuel-litres-input"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Optional station / notes toggle */}
+          <details className="border border-[#262626] p-4 open:pb-4" data-testid="optional-fields">
+            <summary className="ft-overline cursor-pointer text-[#A3A3A3] hover:text-white">Optional · Station & notes</summary>
+            <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <Field
+                label="Station"
+                testid="refuel-station-input"
+                value={form.station}
+                onChange={(v) => setForm({ ...form, station: v })}
+                filled={autoFilled.station}
+                placeholder="e.g. IOCL Chandkheda"
+              />
+              <div>
+                <label className="ft-overline block mb-2">Notes</label>
+                <input
+                  value={form.notes}
+                  onChange={(e) => setForm({ ...form, notes: e.target.value })}
+                  className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] transition-colors duration-200"
+                  data-testid="refuel-notes-input"
+                />
+              </div>
+            </div>
+          </details>
 
           <button
             type="submit"
             disabled={saving}
-            className="w-full bg-[#FF5A1F] text-black px-6 py-3 font-bold inline-flex items-center justify-center gap-2 hover:bg-[#E04F1A] transition-colors duration-200 disabled:opacity-60"
+            className="w-full bg-[#FF5A1F] text-black px-6 py-4 font-bold text-lg inline-flex items-center justify-center gap-2 hover:bg-[#E04F1A] transition-colors duration-200 disabled:opacity-60"
             data-testid="refuel-submit-button"
           >
-            {saving ? <Loader2 size={16} className="animate-spin" /> : <CheckCircle2 size={16} />}
+            {saving ? <Loader2 size={18} className="animate-spin" /> : <CheckCircle2 size={18} />}
             {online ? "Log refuel" : "Queue refuel (offline)"}
           </button>
         </form>

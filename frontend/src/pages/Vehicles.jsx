@@ -4,7 +4,7 @@ import { Plus, Trash2, Car, Loader2, X, ArrowUpRight } from "lucide-react";
 import { toast } from "sonner";
 import { Link } from "react-router-dom";
 
-const FUEL_TYPES = ["Petrol", "Diesel", "CNG", "EV"];
+const FUEL_TYPES = ["Petrol", "Diesel", "CNG", "EV", "CNG+Petrol"];
 
 export default function Vehicles() {
   const [vehicles, setVehicles] = useState([]);

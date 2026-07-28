@@ -413,6 +413,98 @@ class TestReceipts:
         requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
 
 
+# ---------- Fuel Prices (Ahmedabad) + CNG+Petrol vehicle ----------
+class TestFuelPricesAndDualFuel:
+    def test_get_fuel_prices_defaults(self, user_token):
+        r = requests.get(f"{API}/settings/fuel-prices", headers=_hdr(user_token))
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert "city" in d and "prices" in d and "updated_at" in d
+        # Seeded on startup with Ahmedabad defaults
+        for k in ["Petrol", "Diesel", "CNG", "EV"]:
+            assert k in d["prices"], f"missing default price for {k}"
+            assert isinstance(d["prices"][k], (int, float))
+        assert d["prices"]["Petrol"] > 0
+        assert d["prices"]["Diesel"] > 0
+        assert d["prices"]["CNG"] > 0
+
+    def test_get_fuel_prices_requires_auth(self):
+        r = requests.get(f"{API}/settings/fuel-prices")
+        assert r.status_code == 401
+
+    def test_put_fuel_prices_admin_only(self, user_token):
+        r = requests.put(f"{API}/settings/fuel-prices", headers=_hdr(user_token),
+                         json={"prices": {"Petrol": 100.0}, "city": "Ahmedabad"})
+        assert r.status_code == 403
+
+    def test_put_fuel_prices_admin_persists(self, admin_token):
+        # snapshot current for restore
+        cur = requests.get(f"{API}/settings/fuel-prices", headers=_hdr(admin_token)).json()
+        orig_prices, orig_city = cur["prices"], cur["city"]
+        try:
+            new_prices = {"Petrol": 101.11, "Diesel": 93.33, "CNG": 80.5, "EV": 0.0}
+            r = requests.put(f"{API}/settings/fuel-prices", headers=_hdr(admin_token),
+                             json={"prices": new_prices, "city": "Ahmedabad"})
+            assert r.status_code == 200
+            assert r.json()["ok"] is True
+            # GET must reflect updated values
+            r2 = requests.get(f"{API}/settings/fuel-prices", headers=_hdr(admin_token))
+            d = r2.json()
+            assert d["city"] == "Ahmedabad"
+            for k, v in new_prices.items():
+                assert abs(d["prices"][k] - v) < 0.01
+            assert d["updated_at"]
+        finally:
+            requests.put(f"{API}/settings/fuel-prices", headers=_hdr(admin_token),
+                         json={"prices": orig_prices, "city": orig_city})
+
+    def test_create_vehicle_cng_petrol(self, admin_token):
+        num = f"DUAL-{uuid.uuid4().hex[:6].upper()}"
+        r = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
+                         json={"number": num, "name": "DualCar", "fuel_type": "CNG+Petrol",
+                               "initial_odometer": 1000})
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert d["fuel_type"] == "CNG+Petrol"
+        vid = d["id"]
+        # GET vehicle returns same
+        lst = requests.get(f"{API}/vehicles", headers=_hdr(admin_token)).json()
+        got = next(v for v in lst if v["id"] == vid)
+        assert got["fuel_type"] == "CNG+Petrol"
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+    def test_create_vehicle_all_fuel_types(self, admin_token):
+        for ft in ["Petrol", "Diesel", "CNG", "EV"]:
+            num = f"FT-{ft[:3].upper()}-{uuid.uuid4().hex[:5]}"
+            r = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
+                             json={"number": num, "name": f"Car {ft}", "fuel_type": ft,
+                                   "initial_odometer": 0})
+            assert r.status_code == 200, f"{ft} failed: {r.text}"
+            assert r.json()["fuel_type"] == ft
+            requests.delete(f"{API}/vehicles/{r.json()['id']}", headers=_hdr(admin_token))
+
+    def test_invalid_fuel_type_rejected(self, admin_token):
+        num = f"BAD-{uuid.uuid4().hex[:5]}"
+        r = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
+                         json={"number": num, "name": "Bad", "fuel_type": "Hydrogen",
+                               "initial_odometer": 0})
+        assert r.status_code == 422
+
+    def test_dual_fuel_refuel_with_cng_fuel_type(self, admin_token, user_token):
+        num = f"DUALR-{uuid.uuid4().hex[:6].upper()}"
+        vid = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
+                            json={"number": num, "name": "Dual", "fuel_type": "CNG+Petrol",
+                                  "initial_odometer": 500}).json()["id"]
+        # Refuel with CNG chosen
+        r = requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
+            "vehicle_id": vid, "odometer": 600, "litres": 5, "rate": 80, "amount": 400,
+            "fuel_type": "CNG", "refuelled_at": "2025-06-10T10:00:00+00:00"
+        })
+        assert r.status_code == 200, r.text
+        assert r.json()["fuel_type"] == "CNG"
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+
 # ---------- Regression: vehicles + refuels + reports basics ----------
 class TestRegression:
     def test_vehicle_crud_and_mileage(self, admin_token, user_token):
