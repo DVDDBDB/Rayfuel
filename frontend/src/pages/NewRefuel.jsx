@@ -131,7 +131,17 @@ export default function NewRefuel() {
       return;
     }
     try {
-      await api.post("/refuels", payload);
+      const { data: created } = await api.post("/refuels", payload);
+      // upload receipt if a file is selected
+      if (file && created?.id) {
+        try {
+          const fd = new FormData();
+          fd.append("file", file);
+          await api.post(`/refuels/${created.id}/receipt`, fd, { headers: { "Content-Type": "multipart/form-data" } });
+        } catch (up) {
+          toast.error("Refuel saved but receipt upload failed: " + formatApiError(up));
+        }
+      }
       toast.success("Refuel logged");
       nav("/refuels");
     } catch (e2) {

@@ -14,9 +14,11 @@ import base64
 import json
 import logging
 import re
+import mimetypes
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Literal
 
+import requests
 import bcrypt
 import jwt as pyjwt
 from pydantic import BaseModel, Field, EmailStr
@@ -32,6 +34,67 @@ JWT_TTL_HOURS = 24 * 7
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("fueltrack")
+
+# ---------- Emergent Object Storage ----------
+STORAGE_URL = "https://integrations.emergentagent.com/objstore/api/v1/storage"
+EMERGENT_KEY = os.environ.get("EMERGENT_LLM_KEY", "")
+APP_NAME = "fueltrack"
+_storage_key: Optional[str] = None
+
+
+def init_storage() -> Optional[str]:
+    global _storage_key
+    if _storage_key:
+        return _storage_key
+    if not EMERGENT_KEY:
+        return None
+    try:
+        r = requests.post(f"{STORAGE_URL}/init", json={"emergent_key": EMERGENT_KEY}, timeout=30)
+        r.raise_for_status()
+        _storage_key = r.json().get("storage_key")
+        return _storage_key
+    except Exception as e:
+        logger.warning("Storage init failed: %s", e)
+        return None
+
+
+def put_object(path: str, data: bytes, content_type: str) -> dict:
+    key = init_storage()
+    if not key:
+        raise HTTPException(503, "Object storage unavailable")
+    r = requests.put(
+        f"{STORAGE_URL}/objects/{path}",
+        headers={"X-Storage-Key": key, "Content-Type": content_type},
+        data=data,
+        timeout=120,
+    )
+    if r.status_code == 403:
+        # refresh key and retry once
+        global _storage_key
+        _storage_key = None
+        key = init_storage()
+        r = requests.put(
+            f"{STORAGE_URL}/objects/{path}",
+            headers={"X-Storage-Key": key, "Content-Type": content_type},
+            data=data,
+            timeout=120,
+        )
+    r.raise_for_status()
+    return r.json()
+
+
+def get_object(path: str) -> tuple:
+    key = init_storage()
+    if not key:
+        raise HTTPException(503, "Object storage unavailable")
+    r = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=60)
+    if r.status_code == 403:
+        global _storage_key
+        _storage_key = None
+        key = init_storage()
+        r = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=60)
+    r.raise_for_status()
+    return r.content, r.headers.get("Content-Type", "application/octet-stream")
 
 # ---------- App ----------
 app = FastAPI(title="FuelTrack API")
@@ -81,9 +144,25 @@ async def get_current_user(
     user = await db.users.find_one({"id": payload["sub"]})
     if not user:
         raise HTTPException(401, "User not found")
+    if user.get("status", "active") != "active":
+        raise HTTPException(403, "Account not active")
     user.pop("_id", None)
     user.pop("password_hash", None)
     return user
+
+
+async def get_user_from_token(token: str) -> Optional[dict]:
+    """Lightweight lookup for query-param auth (used by <img src>)."""
+    try:
+        payload = pyjwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])
+    except pyjwt.InvalidTokenError:
+        return None
+    u = await db.users.find_one({"id": payload["sub"]})
+    if not u or u.get("status", "active") != "active":
+        return None
+    u.pop("_id", None)
+    u.pop("password_hash", None)
+    return u
 
 
 async def require_admin(user: dict = Depends(get_current_user)) -> dict:
@@ -135,6 +214,8 @@ class RefuelOut(RefuelIn):
     km_since_last: Optional[float] = None
     mileage: Optional[float] = None  # km/l on this fillup
     cost_per_km: Optional[float] = None
+    receipt_path: Optional[str] = None
+    receipt_type: Optional[str] = None
 
 
 # ---------- Auth Routes ----------
@@ -149,14 +230,19 @@ async def register(data: RegisterIn):
         "email": email,
         "name": data.name.strip(),
         "role": "user",
+        "status": "pending",  # awaits admin approval
         "password_hash": hash_password(data.password),
         "created_at": iso(now_utc()),
     }
     await db.users.insert_one(doc)
-    token = create_token(user_id, email, "user")
     doc.pop("_id", None)
     doc.pop("password_hash", None)
-    return {"token": token, "user": doc}
+    # No token issued until admin approves
+    return {
+        "token": None,
+        "user": doc,
+        "message": "Registration received. An admin will approve your account shortly.",
+    }
 
 
 @api.post("/auth/login")
@@ -165,6 +251,11 @@ async def login(data: LoginIn):
     user = await db.users.find_one({"email": email})
     if not user or not verify_password(data.password, user["password_hash"]):
         raise HTTPException(401, "Invalid email or password")
+    status = user.get("status", "active")
+    if status == "pending":
+        raise HTTPException(403, "Your account is awaiting admin approval.")
+    if status == "suspended":
+        raise HTTPException(403, "Your account has been suspended. Contact an admin.")
     token = create_token(user["id"], user["email"], user["role"])
     user.pop("_id", None)
     user.pop("password_hash", None)
@@ -178,6 +269,164 @@ async def me(user: dict = Depends(get_current_user)):
 
 @api.post("/auth/logout")
 async def logout(user: dict = Depends(get_current_user)):
+    return {"ok": True}
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str
+    new_password: str
+
+
+@api.post("/auth/change-password")
+async def change_password(data: ChangePasswordIn, user: dict = Depends(get_current_user)):
+    if len(data.new_password) < 6:
+        raise HTTPException(400, "Password must be at least 6 characters")
+    doc = await db.users.find_one({"id": user["id"]})
+    if not doc or not verify_password(data.current_password, doc["password_hash"]):
+        raise HTTPException(400, "Current password is incorrect")
+    await db.users.update_one({"id": user["id"]}, {"$set": {"password_hash": hash_password(data.new_password)}})
+    return {"ok": True}
+
+
+class ForgotPasswordIn(BaseModel):
+    email: EmailStr
+    reason: Optional[str] = None
+
+
+@api.post("/auth/forgot-password")
+async def forgot_password(data: ForgotPasswordIn):
+    email = data.email.lower().strip()
+    user = await db.users.find_one({"email": email})
+    # Always return ok to avoid email enumeration, but only insert if user exists
+    if user:
+        # If there's an active pending request for this email, skip duplicate
+        existing = await db.password_resets.find_one({"email": email, "status": "pending"})
+        if not existing:
+            await db.password_resets.insert_one({
+                "id": str(uuid.uuid4()),
+                "email": email,
+                "user_id": user["id"],
+                "reason": (data.reason or "").strip()[:500] or None,
+                "status": "pending",
+                "created_at": iso(now_utc()),
+            })
+    return {"ok": True, "message": "If an account exists, an admin will review your reset request."}
+
+
+# ---------- Admin User Management ----------
+class AdminCreateUserIn(BaseModel):
+    name: str
+    email: EmailStr
+    password: str
+    role: Literal["user", "admin"] = "user"
+
+
+class AdminSetPasswordIn(BaseModel):
+    new_password: str
+
+
+@api.get("/admin/users")
+async def list_users(admin: dict = Depends(require_admin)):
+    docs = await db.users.find({}, {"_id": 0, "password_hash": 0}).sort("created_at", -1).to_list(1000)
+    return docs
+
+
+@api.post("/admin/users")
+async def admin_create_user(data: AdminCreateUserIn, admin: dict = Depends(require_admin)):
+    email = data.email.lower().strip()
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(400, "Email already registered")
+    if len(data.password) < 6:
+        raise HTTPException(400, "Password must be at least 6 characters")
+    user_id = str(uuid.uuid4())
+    doc = {
+        "id": user_id,
+        "email": email,
+        "name": data.name.strip(),
+        "role": data.role,
+        "status": "active",
+        "password_hash": hash_password(data.password),
+        "created_at": iso(now_utc()),
+    }
+    await db.users.insert_one(doc)
+    doc.pop("_id", None)
+    doc.pop("password_hash", None)
+    return doc
+
+
+@api.post("/admin/users/{uid}/approve")
+async def admin_approve_user(uid: str, admin: dict = Depends(require_admin)):
+    r = await db.users.update_one({"id": uid, "status": "pending"}, {"$set": {"status": "active"}})
+    if r.matched_count == 0:
+        raise HTTPException(404, "Pending user not found")
+    return {"ok": True}
+
+
+@api.post("/admin/users/{uid}/suspend")
+async def admin_suspend_user(uid: str, admin: dict = Depends(require_admin)):
+    if uid == admin["id"]:
+        raise HTTPException(400, "You cannot suspend yourself")
+    r = await db.users.update_one({"id": uid}, {"$set": {"status": "suspended"}})
+    if r.matched_count == 0:
+        raise HTTPException(404, "User not found")
+    return {"ok": True}
+
+
+@api.post("/admin/users/{uid}/activate")
+async def admin_activate_user(uid: str, admin: dict = Depends(require_admin)):
+    r = await db.users.update_one({"id": uid}, {"$set": {"status": "active"}})
+    if r.matched_count == 0:
+        raise HTTPException(404, "User not found")
+    return {"ok": True}
+
+
+@api.delete("/admin/users/{uid}")
+async def admin_delete_user(uid: str, admin: dict = Depends(require_admin)):
+    if uid == admin["id"]:
+        raise HTTPException(400, "You cannot delete yourself")
+    r = await db.users.delete_one({"id": uid})
+    if r.deleted_count == 0:
+        raise HTTPException(404, "User not found")
+    return {"ok": True}
+
+
+@api.post("/admin/users/{uid}/password")
+async def admin_set_user_password(uid: str, data: AdminSetPasswordIn, admin: dict = Depends(require_admin)):
+    if len(data.new_password) < 6:
+        raise HTTPException(400, "Password must be at least 6 characters")
+    r = await db.users.update_one({"id": uid}, {"$set": {"password_hash": hash_password(data.new_password)}})
+    if r.matched_count == 0:
+        raise HTTPException(404, "User not found")
+    return {"ok": True}
+
+
+@api.get("/admin/password-resets")
+async def list_password_resets(admin: dict = Depends(require_admin)):
+    docs = await db.password_resets.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+    return docs
+
+
+class FulfillResetIn(BaseModel):
+    new_password: str
+
+
+@api.post("/admin/password-resets/{rid}/fulfill")
+async def fulfill_password_reset(rid: str, data: FulfillResetIn, admin: dict = Depends(require_admin)):
+    if len(data.new_password) < 6:
+        raise HTTPException(400, "Password must be at least 6 characters")
+    req = await db.password_resets.find_one({"id": rid})
+    if not req or req.get("status") != "pending":
+        raise HTTPException(404, "Reset request not found or already handled")
+    await db.users.update_one({"id": req["user_id"]}, {"$set": {"password_hash": hash_password(data.new_password), "status": "active"}})
+    await db.password_resets.update_one({"id": rid}, {"$set": {"status": "fulfilled", "fulfilled_at": iso(now_utc()), "fulfilled_by": admin["id"]}})
+    return {"ok": True}
+
+
+@api.post("/admin/password-resets/{rid}/dismiss")
+async def dismiss_password_reset(rid: str, admin: dict = Depends(require_admin)):
+    r = await db.password_resets.update_one({"id": rid, "status": "pending"}, {"$set": {"status": "dismissed", "fulfilled_at": iso(now_utc()), "fulfilled_by": admin["id"]}})
+    if r.matched_count == 0:
+        raise HTTPException(404, "Pending reset not found")
     return {"ok": True}
 
 
@@ -268,6 +517,7 @@ async def create_refuel(data: RefuelIn, user: dict = Depends(get_current_user)):
     doc["refuelled_at"] = when_iso
     doc["id"] = str(uuid.uuid4())
     doc["user_id"] = user["id"]
+    doc["receipt_path"] = None
     doc["created_at"] = iso(now_utc())
     await db.refuels.insert_one(doc)
     doc.pop("_id", None)
@@ -275,15 +525,52 @@ async def create_refuel(data: RefuelIn, user: dict = Depends(get_current_user)):
     return doc
 
 
+class RefuelPatch(BaseModel):
+    vehicle_id: Optional[str] = None
+    odometer: Optional[float] = None
+    litres: Optional[float] = None
+    rate: Optional[float] = None
+    amount: Optional[float] = None
+    station: Optional[str] = None
+    fuel_type: Optional[str] = None
+    refuelled_at: Optional[str] = None
+    notes: Optional[str] = None
+
+
+@api.put("/refuels/{rid}", response_model=RefuelOut)
+async def update_refuel(rid: str, data: RefuelPatch, admin: dict = Depends(require_admin)):
+    doc = await db.refuels.find_one({"id": rid})
+    if not doc:
+        raise HTTPException(404, "Refuel not found")
+    patch = {k: v for k, v in data.model_dump().items() if v is not None}
+    if "vehicle_id" in patch:
+        if not await db.vehicles.find_one({"id": patch["vehicle_id"]}):
+            raise HTTPException(400, "Vehicle not found")
+    if patch:
+        await db.refuels.update_one({"id": rid}, {"$set": patch})
+    doc = await db.refuels.find_one({"id": rid}, {"_id": 0})
+    doc = await _enrich_refuel(doc)
+    return doc
+
+
 @api.get("/refuels", response_model=List[RefuelOut])
 async def list_refuels(
     vehicle_id: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
     limit: int = 200,
     user: dict = Depends(get_current_user),
 ):
     q: dict = {}
     if vehicle_id:
         q["vehicle_id"] = vehicle_id
+    if date_from or date_to:
+        r = {}
+        if date_from:
+            r["$gte"] = date_from
+        if date_to:
+            r["$lte"] = date_to + "T23:59:59Z" if len(date_to) == 10 else date_to
+        q["refuelled_at"] = r
     docs = (
         await db.refuels.find(q, {"_id": 0})
         .sort("refuelled_at", -1)
@@ -295,10 +582,78 @@ async def list_refuels(
 
 @api.delete("/refuels/{rid}")
 async def delete_refuel(rid: str, user: dict = Depends(get_current_user)):
-    r = await db.refuels.delete_one({"id": rid})
-    if r.deleted_count == 0:
+    doc = await db.refuels.find_one({"id": rid})
+    if not doc:
         raise HTTPException(404, "Refuel not found")
+    # Only admin or the refuel's owner can delete
+    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+        raise HTTPException(403, "Not allowed")
+    await db.refuels.delete_one({"id": rid})
     return {"ok": True}
+
+
+# ---------- Receipts (object storage) ----------
+_ALLOWED_MIME = {"image/jpeg", "image/png", "image/webp"}
+
+
+@api.post("/refuels/{rid}/receipt")
+async def upload_receipt(rid: str, file: UploadFile = File(...), user: dict = Depends(get_current_user)):
+    doc = await db.refuels.find_one({"id": rid})
+    if not doc:
+        raise HTTPException(404, "Refuel not found")
+    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+        raise HTTPException(403, "Not allowed")
+    ct = (file.content_type or "").lower()
+    if ct not in _ALLOWED_MIME:
+        raise HTTPException(400, "Only JPEG, PNG or WEBP images are allowed")
+    data = await file.read()
+    if len(data) > 8 * 1024 * 1024:
+        raise HTTPException(400, "File too large (max 8MB)")
+    ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[ct]
+    path = f"{APP_NAME}/receipts/{doc.get('user_id') or 'unknown'}/{uuid.uuid4()}.{ext}"
+    result = put_object(path, data, ct)
+    stored_path = result.get("path", path)
+    await db.refuels.update_one({"id": rid}, {"$set": {"receipt_path": stored_path, "receipt_type": ct}})
+    return {"ok": True, "receipt_path": stored_path}
+
+
+@api.delete("/refuels/{rid}/receipt")
+async def delete_receipt(rid: str, user: dict = Depends(get_current_user)):
+    doc = await db.refuels.find_one({"id": rid})
+    if not doc:
+        raise HTTPException(404, "Refuel not found")
+    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+        raise HTTPException(403, "Not allowed")
+    # Soft-delete: just clear the pointer (storage has no delete API)
+    await db.refuels.update_one({"id": rid}, {"$set": {"receipt_path": None, "receipt_type": None}})
+    return {"ok": True}
+
+
+from fastapi import Response, Query
+
+
+@api.get("/files/{path:path}")
+async def get_file(
+    path: str,
+    auth: Optional[str] = Query(None),
+    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+):
+    token = None
+    if creds is not None:
+        token = creds.credentials
+    elif auth:
+        token = auth
+    user = await get_user_from_token(token) if token else None
+    if not user:
+        raise HTTPException(401, "Not authenticated")
+    # Ensure the requested path is referenced by an existing refuel
+    ref = await db.refuels.find_one({"receipt_path": path})
+    if not ref:
+        raise HTTPException(404, "File not found")
+    if user["role"] != "admin" and ref.get("user_id") != user["id"]:
+        raise HTTPException(403, "Not allowed")
+    content, content_type = get_object(path)
+    return Response(content=content, media_type=ref.get("receipt_type") or content_type)
 
 
 # ---------- OCR ----------
@@ -417,36 +772,62 @@ def _period_start(period: str) -> datetime:
 
 
 @api.get("/reports/summary")
-async def report_summary(user: dict = Depends(get_current_user)):
+async def report_summary(
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
     now = now_utc()
+    year_start = now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
     starts = {
         "day": now.replace(hour=0, minute=0, second=0, microsecond=0),
         "week": (now - timedelta(days=7)),
         "month": (now - timedelta(days=30)),
+        "year": year_start,
     }
     totals = {}
     for k, s in starts.items():
         docs = await db.refuels.find(
             {"refuelled_at": {"$gte": iso(s)}}, {"_id": 0, "amount": 1, "litres": 1}
-        ).to_list(10000)
+        ).to_list(50000)
         totals[k] = {
             "amount": round(sum(d.get("amount", 0) or 0 for d in docs), 2),
             "litres": round(sum(d.get("litres", 0) or 0 for d in docs), 2),
             "count": len(docs),
         }
-    # per-vehicle stats
+
+    # Range filter for per-vehicle aggregate + station spend + daily
+    range_q: dict = {}
+    if date_from or date_to:
+        r: dict = {}
+        if date_from:
+            r["$gte"] = date_from
+        if date_to:
+            r["$lte"] = (date_to + "T23:59:59Z") if len(date_to) == 10 else date_to
+        range_q["refuelled_at"] = r
+
+    # Range totals
+    range_docs = await db.refuels.find(range_q, {"_id": 0, "amount": 1, "litres": 1}).to_list(50000) if range_q else None
+    range_total = None
+    if range_docs is not None:
+        range_total = {
+            "amount": round(sum(d.get("amount", 0) or 0 for d in range_docs), 2),
+            "litres": round(sum(d.get("litres", 0) or 0 for d in range_docs), 2),
+            "count": len(range_docs),
+        }
+
     vehicles = await db.vehicles.find({}, {"_id": 0}).to_list(1000)
     per_vehicle = []
     for v in vehicles:
+        vq = {"vehicle_id": v["id"]}
+        if range_q:
+            vq.update(range_q)
         refuels = (
-            await db.refuels.find({"vehicle_id": v["id"]}, {"_id": 0})
+            await db.refuels.find(vq, {"_id": 0})
             .sort("refuelled_at", 1)
             .to_list(5000)
         )
         total_amount_all = sum(r.get("amount", 0) or 0 for r in refuels)
-        # For km/l & ₹/km we exclude the first fillup because that odometer
-        # marks the START; the first fillup's litres fuelled kms driven BEFORE
-        # we started tracking.
         if len(refuels) >= 2:
             first_od = refuels[0]["odometer"]
             last_od = refuels[-1]["odometer"]
@@ -473,27 +854,24 @@ async def report_summary(user: dict = Depends(get_current_user)):
             "cost_per_km": cost_per_km,
             "refuel_count": len(refuels),
         })
-    # rankings — worst mileage (lowest km/l among those with mileage)
     with_mileage = [p for p in per_vehicle if p["avg_mileage"] is not None]
     worst_vehicle = min(with_mileage, key=lambda p: p["avg_mileage"]) if with_mileage else None
     best_vehicle = max(with_mileage, key=lambda p: p["avg_mileage"]) if with_mileage else None
-    # daily spend for last 30 days
-    thirty = now - timedelta(days=30)
-    docs = (
-        await db.refuels.find(
+    # daily spend
+    if range_q:
+        docs_daily = await db.refuels.find(range_q, {"_id": 0, "amount": 1, "refuelled_at": 1}).sort("refuelled_at", 1).to_list(50000)
+    else:
+        thirty = now - timedelta(days=30)
+        docs_daily = await db.refuels.find(
             {"refuelled_at": {"$gte": iso(thirty)}}, {"_id": 0, "amount": 1, "refuelled_at": 1}
-        )
-        .sort("refuelled_at", 1)
-        .to_list(10000)
-    )
+        ).sort("refuelled_at", 1).to_list(50000)
     daily: dict = {}
-    for d in docs:
+    for d in docs_daily:
         day = d["refuelled_at"][:10]
         daily[day] = daily.get(day, 0) + (d.get("amount", 0) or 0)
     daily_series = [{"date": k, "amount": round(v, 2)} for k, v in sorted(daily.items())]
-    # station-wise
     station_agg: dict = {}
-    all_refuels = await db.refuels.find({}, {"_id": 0, "station": 1, "amount": 1}).to_list(50000)
+    all_refuels = await db.refuels.find(range_q if range_q else {}, {"_id": 0, "station": 1, "amount": 1}).to_list(50000)
     for r in all_refuels:
         st = (r.get("station") or "Unknown").strip() or "Unknown"
         station_agg[st] = station_agg.get(st, 0) + (r.get("amount", 0) or 0)
@@ -504,6 +882,7 @@ async def report_summary(user: dict = Depends(get_current_user)):
     )[:10]
     return {
         "totals": totals,
+        "range_total": range_total,
         "per_vehicle": per_vehicle,
         "worst_vehicle": worst_vehicle,
         "best_vehicle": best_vehicle,
@@ -552,6 +931,15 @@ async def on_start():
     await db.vehicles.create_index("number", unique=True)
     await db.refuels.create_index("id", unique=True)
     await db.refuels.create_index([("vehicle_id", 1), ("refuelled_at", -1)])
+    await db.password_resets.create_index("id", unique=True)
+    await db.password_resets.create_index("email")
+    # backfill status="active" on any legacy user missing it
+    await db.users.update_many({"status": {"$exists": False}}, {"$set": {"status": "active"}})
+    # init object storage (best-effort)
+    try:
+        init_storage()
+    except Exception as e:
+        logger.warning("Storage init failed at startup: %s", e)
     # seed admin
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@fueltrack.app").lower()
     admin_pw = os.environ.get("ADMIN_PASSWORD", "admin123")
@@ -562,16 +950,17 @@ async def on_start():
             "email": admin_email,
             "name": "Admin",
             "role": "admin",
+            "status": "active",
             "password_hash": hash_password(admin_pw),
             "created_at": iso(now_utc()),
         })
         logger.info("Seeded admin user %s", admin_email)
-    elif not verify_password(admin_pw, existing["password_hash"]):
-        await db.users.update_one(
-            {"email": admin_email},
-            {"$set": {"password_hash": hash_password(admin_pw), "role": "admin"}},
-        )
-        logger.info("Updated admin password hash")
+    else:
+        # Ensure admin is active + role is admin
+        update = {"status": "active", "role": "admin"}
+        if not verify_password(admin_pw, existing["password_hash"]):
+            update["password_hash"] = hash_password(admin_pw)
+        await db.users.update_one({"email": admin_email}, {"$set": update})
 
 
 @app.on_event("shutdown")

@@ -1,14 +1,20 @@
 import { useEffect, useState } from "react";
 import { api, formatApiError } from "@/lib/api";
-import { Trash2, Filter } from "lucide-react";
+import { Trash2, Filter, Pencil } from "lucide-react";
 import { toast } from "sonner";
 import { Link } from "react-router-dom";
+import RefuelEditModal from "@/components/RefuelEditModal";
+import ReceiptViewer, { ReceiptEmpty } from "@/components/ReceiptViewer";
+import { useAuth } from "@/context/AuthContext";
 
 export default function Refuels() {
+  const { user } = useAuth();
+  const isAdmin = user && user.role === "admin";
   const [refuels, setRefuels] = useState([]);
   const [vehicles, setVehicles] = useState([]);
   const [vehicleId, setVehicleId] = useState("");
   const [loading, setLoading] = useState(true);
+  const [editing, setEditing] = useState(null);
 
   const load = async (vid = vehicleId) => {
     setLoading(true);
@@ -69,7 +75,7 @@ export default function Refuels() {
           <table className="w-full" data-testid="refuels-table">
             <thead>
               <tr>
-                {["Date", "Vehicle", "Odometer", "Litres", "Rate", "Amount", "Km Since", "Mileage", "₹/km", "Station", ""].map((h) => (
+                {["Date", "Vehicle", "Odometer", "Litres", "Rate", "Amount", "Km Since", "Mileage", "₹/km", "Station", "Receipt", ""].map((h) => (
                   <th key={h} className="text-left py-4 px-3 text-xs uppercase tracking-wider font-bold text-[#737373] border-b border-[#262626]">{h}</th>
                 ))}
               </tr>
@@ -95,10 +101,20 @@ export default function Refuels() {
                     <td className="py-3 px-3 text-right text-[#FF5A1F]">{r.mileage ? `${r.mileage} km/l` : <span className="text-[#737373]">—</span>}</td>
                     <td className="py-3 px-3 text-right">{r.cost_per_km ? `₹${r.cost_per_km}` : <span className="text-[#737373]">—</span>}</td>
                     <td className="py-3 px-3 text-[#A3A3A3]">{r.station || "—"}</td>
+                    <td className="py-3 px-3">
+                      {r.receipt_path ? <ReceiptViewer path={r.receipt_path} /> : <ReceiptEmpty />}
+                    </td>
                     <td className="py-3 px-3 text-right">
-                      <button onClick={() => remove(r)} className="text-[#EF4444] hover:text-white hover:bg-[#EF4444] p-2 transition-colors duration-200" data-testid={`refuel-delete-${r.id}`}>
-                        <Trash2 size={14} />
-                      </button>
+                      <div className="inline-flex gap-1">
+                        {isAdmin && (
+                          <button onClick={() => setEditing(r)} className="text-[#3B82F6] hover:text-white hover:bg-[#3B82F6] p-2 transition-colors duration-200" data-testid={`refuel-edit-${r.id}`}>
+                            <Pencil size={14} />
+                          </button>
+                        )}
+                        <button onClick={() => remove(r)} className="text-[#EF4444] hover:text-white hover:bg-[#EF4444] p-2 transition-colors duration-200" data-testid={`refuel-delete-${r.id}`}>
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -107,6 +123,13 @@ export default function Refuels() {
           </table>
         )}
       </div>
+      <RefuelEditModal
+        open={!!editing}
+        refuel={editing}
+        vehicles={vehicles}
+        onClose={() => setEditing(null)}
+        onSaved={() => load()}
+      />
     </div>
   );
 }

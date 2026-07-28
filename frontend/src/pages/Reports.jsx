@@ -4,28 +4,66 @@ import { api } from "@/lib/api";
 import {
   BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend,
 } from "recharts";
-import { AlertTriangle, TrendingUp, Fuel, Gauge } from "lucide-react";
+import { AlertTriangle, TrendingUp, Fuel, Gauge, Calendar, RefreshCw } from "lucide-react";
 
 const INR = (n) => `₹${(n ?? 0).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
+
+const PRESETS = [
+  { key: "7", label: "7D", days: 7 },
+  { key: "30", label: "30D", days: 30 },
+  { key: "90", label: "90D", days: 90 },
+  { key: "365", label: "1Y", days: 365 },
+  { key: "ytd", label: "YTD" },
+  { key: "custom", label: "Custom" },
+];
+
+function isoDate(d) {
+  return d.toISOString().slice(0, 10);
+}
 
 export default function Reports() {
   const [summary, setSummary] = useState(null);
   const [economy, setEconomy] = useState(null);
   const [selectedVehicle, setSelectedVehicle] = useState("");
   const [loading, setLoading] = useState(true);
+  const [preset, setPreset] = useState("30");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
   const navigate = useNavigate();
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const { data } = await api.get("/reports/summary");
-        setSummary(data);
-        if (data.per_vehicle?.[0]) setSelectedVehicle(data.per_vehicle[0].id);
-      } finally {
-        setLoading(false);
-      }
-    })();
-  }, []);
+  const currentRange = () => {
+    const now = new Date();
+    if (preset === "custom") {
+      return { from, to };
+    }
+    if (preset === "ytd") {
+      return { from: `${now.getUTCFullYear()}-01-01`, to: isoDate(now) };
+    }
+    const days = Number(preset);
+    if (!Number.isNaN(days)) {
+      const d = new Date(now);
+      d.setUTCDate(d.getUTCDate() - days);
+      return { from: isoDate(d), to: isoDate(now) };
+    }
+    return { from: "", to: "" };
+  };
+
+  const fetchSummary = async () => {
+    setLoading(true);
+    const { from: f, to: t } = currentRange();
+    try {
+      const params = {};
+      if (f) params.date_from = f;
+      if (t) params.date_to = t;
+      const { data } = await api.get("/reports/summary", { params });
+      setSummary(data);
+      if (!selectedVehicle && data.per_vehicle?.[0]) setSelectedVehicle(data.per_vehicle[0].id);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => { fetchSummary(); /* eslint-disable-next-line */ }, [preset, from, to]);
 
   useEffect(() => {
     if (!selectedVehicle) return;
@@ -35,10 +73,12 @@ export default function Reports() {
     })();
   }, [selectedVehicle]);
 
-  if (loading) return <div className="text-[#737373]">Loading reports…</div>;
+  if (loading && !summary) return <div className="text-[#737373]">Loading reports…</div>;
 
   const worst = summary?.worst_vehicle;
   const per = summary?.per_vehicle || [];
+  const rangeTotal = summary?.range_total;
+  const yearTotal = summary?.totals?.year;
 
   return (
     <div className="space-y-10">
@@ -46,6 +86,59 @@ export default function Reports() {
         <p className="ft-overline mb-2">ANALYTICS</p>
         <h1 className="font-display text-4xl sm:text-5xl font-black tracking-tighter leading-none">Reports</h1>
         <p className="mt-3 text-[#A3A3A3]">Where the money goes, which vehicle bleeds most, and how mileage trends over time.</p>
+      </div>
+
+      {/* Date range control */}
+      <div className="ft-card p-4 sm:p-5 flex items-center flex-wrap gap-3" data-testid="date-range-panel">
+        <Calendar size={16} className="text-[#FF5A1F]" />
+        <span className="ft-overline">DATE RANGE</span>
+        <div className="flex gap-1 flex-wrap">
+          {PRESETS.map((p) => (
+            <button
+              key={p.key}
+              onClick={() => setPreset(p.key)}
+              className={`px-3 py-1.5 text-xs font-bold uppercase tracking-wider border transition-colors duration-200 ${preset === p.key ? "bg-[#FF5A1F] text-black border-[#FF5A1F]" : "border-[#262626] text-[#A3A3A3] hover:text-white hover:border-[#FF5A1F]"}`}
+              data-testid={`preset-${p.key}`}
+            >
+              {p.label}
+            </button>
+          ))}
+        </div>
+        {preset === "custom" && (
+          <div className="flex gap-2 items-center flex-wrap">
+            <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className="bg-[#0A0A0A] border border-[#262626] px-3 py-1.5 font-mono text-white text-xs focus:outline-none focus:border-[#FF5A1F]" data-testid="range-from" />
+            <span className="text-[#737373]">→</span>
+            <input type="date" value={to} onChange={(e) => setTo(e.target.value)} className="bg-[#0A0A0A] border border-[#262626] px-3 py-1.5 font-mono text-white text-xs focus:outline-none focus:border-[#FF5A1F]" data-testid="range-to" />
+          </div>
+        )}
+        <button onClick={fetchSummary} className="ml-auto border border-[#262626] hover:border-[#FF5A1F] text-[#A3A3A3] hover:text-white px-3 py-1.5 inline-flex items-center gap-2 text-xs transition-colors" data-testid="refresh-reports">
+          <RefreshCw size={14} /> Refresh
+        </button>
+      </div>
+
+      {/* Range totals + year */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 sm:gap-6">
+        <div className="ft-card p-6" data-testid="range-total-card">
+          <p className="ft-overline">SELECTED RANGE</p>
+          <p className="font-mono text-3xl font-medium mt-3 text-white">{INR(rangeTotal?.amount)}</p>
+          <p className="mt-2 text-xs text-[#737373]">
+            {rangeTotal ? `${rangeTotal.count} refuels · ${(rangeTotal.litres || 0).toFixed(1)} L` : "—"}
+          </p>
+        </div>
+        <div className="ft-card p-6" data-testid="year-total-card">
+          <p className="ft-overline text-[#FF5A1F]">THIS YEAR</p>
+          <p className="font-mono text-3xl font-medium mt-3 text-[#FF5A1F]">{INR(yearTotal?.amount)}</p>
+          <p className="mt-2 text-xs text-[#737373]">
+            {yearTotal ? `${yearTotal.count} refuels · ${(yearTotal.litres || 0).toFixed(1)} L` : "—"}
+          </p>
+        </div>
+        <div className="ft-card p-6">
+          <p className="ft-overline">AVG DAILY SPEND</p>
+          <p className="font-mono text-3xl font-medium mt-3 text-white">
+            {rangeTotal && rangeTotal.count ? INR((rangeTotal.amount || 0) / Math.max(1, (summary?.daily_spend?.length || 1))) : "—"}
+          </p>
+          <p className="mt-2 text-xs text-[#737373]">Over {summary?.daily_spend?.length || 0} refuelling days</p>
+        </div>
       </div>
 
       {/* Worst vehicle callout */}

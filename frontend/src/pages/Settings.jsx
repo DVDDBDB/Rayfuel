@@ -1,0 +1,424 @@
+import { useEffect, useState } from "react";
+import { api, formatApiError } from "@/lib/api";
+import { useAuth } from "@/context/AuthContext";
+import {
+  Users, KeyRound, UserPlus, Shield, ShieldOff, Trash2, Check, X, Loader2, RefreshCw, Mail, Lock,
+} from "lucide-react";
+import { toast } from "sonner";
+
+export default function Settings() {
+  const { user } = useAuth();
+  const isAdmin = user && user.role === "admin";
+  const [tab, setTab] = useState("account");
+
+  return (
+    <div className="space-y-8">
+      <div>
+        <p className="ft-overline mb-2">SETTINGS</p>
+        <h1 className="font-display text-4xl sm:text-5xl font-black tracking-tighter leading-none">Control Room</h1>
+        <p className="mt-3 text-[#A3A3A3]">
+          {isAdmin ? "Manage users, approvals and password resets." : "Manage your account."}
+        </p>
+      </div>
+
+      <div className="flex gap-1 border-b border-[#262626] overflow-x-auto">
+        <TabBtn active={tab === "account"} onClick={() => setTab("account")} testid="settings-tab-account">
+          <Lock size={14} /> Account
+        </TabBtn>
+        {isAdmin && (
+          <>
+            <TabBtn active={tab === "users"} onClick={() => setTab("users")} testid="settings-tab-users">
+              <Users size={14} /> Users
+            </TabBtn>
+            <TabBtn active={tab === "resets"} onClick={() => setTab("resets")} testid="settings-tab-resets">
+              <KeyRound size={14} /> Password Resets
+            </TabBtn>
+          </>
+        )}
+      </div>
+
+      {tab === "account" && <AccountPanel />}
+      {tab === "users" && isAdmin && <UsersPanel />}
+      {tab === "resets" && isAdmin && <ResetsPanel />}
+    </div>
+  );
+}
+
+function TabBtn({ active, onClick, children, testid }) {
+  return (
+    <button
+      onClick={onClick}
+      data-testid={testid}
+      className={`px-4 py-3 text-sm font-semibold inline-flex items-center gap-2 transition-colors duration-200 ${
+        active ? "text-white border-b-2 border-[#FF5A1F] -mb-px" : "text-[#A3A3A3] hover:text-white"
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function AccountPanel() {
+  const { user } = useAuth();
+  const [cur, setCur] = useState("");
+  const [next, setNext] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    if (next !== confirm) return toast.error("New passwords don't match");
+    if (next.length < 6) return toast.error("Password must be at least 6 characters");
+    setSaving(true);
+    try {
+      await api.post("/auth/change-password", { current_password: cur, new_password: next });
+      toast.success("Password changed");
+      setCur(""); setNext(""); setConfirm("");
+    } catch (e2) {
+      toast.error(formatApiError(e2));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+      <div className="ft-card p-6 md:col-span-1">
+        <p className="ft-overline mb-2">PROFILE</p>
+        <p className="font-display text-2xl font-bold tracking-tight">{user?.name}</p>
+        <p className="text-[#A3A3A3] font-mono text-sm mt-1 flex items-center gap-2"><Mail size={12} /> {user?.email}</p>
+        <div className="mt-4 inline-flex items-center gap-2 border border-[#FF5A1F]/40 bg-[#FF5A1F]/10 text-[#FF5A1F] px-2 py-1 text-xs font-bold uppercase tracking-wider">
+          {user?.role}
+        </div>
+      </div>
+      <form onSubmit={submit} className="ft-card p-6 md:col-span-2 space-y-4" data-testid="change-password-form">
+        <p className="ft-overline">CHANGE PASSWORD</p>
+        <FormInput label="Current Password" type="password" value={cur} onChange={setCur} testid="cp-current" required />
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <FormInput label="New Password" type="password" value={next} onChange={setNext} testid="cp-new" required />
+          <FormInput label="Confirm Password" type="password" value={confirm} onChange={setConfirm} testid="cp-confirm" required />
+        </div>
+        <button
+          type="submit"
+          disabled={saving}
+          className="bg-[#FF5A1F] text-black px-6 py-3 font-bold inline-flex items-center gap-2 hover:bg-[#E04F1A] transition-colors duration-200 disabled:opacity-60"
+          data-testid="cp-submit"
+        >
+          {saving ? <Loader2 size={16} className="animate-spin" /> : <Lock size={16} />} Update Password
+        </button>
+      </form>
+    </div>
+  );
+}
+
+function UsersPanel() {
+  const [users, setUsers] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [showAdd, setShowAdd] = useState(false);
+  const [addForm, setAddForm] = useState({ name: "", email: "", password: "", role: "user" });
+  const [saving, setSaving] = useState(false);
+  const [showPwFor, setShowPwFor] = useState(null); // user id
+  const [newPw, setNewPw] = useState("");
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const { data } = await api.get("/admin/users");
+      setUsers(data);
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => { load(); }, []);
+
+  const act = async (u, kind) => {
+    try {
+      await api.post(`/admin/users/${u.id}/${kind}`);
+      toast.success(`${kind} · ${u.email}`);
+      load();
+    } catch (e) { toast.error(formatApiError(e)); }
+  };
+
+  const remove = async (u) => {
+    if (!window.confirm(`Delete ${u.email}? This is permanent.`)) return;
+    try {
+      await api.delete(`/admin/users/${u.id}`);
+      toast.success("Deleted");
+      load();
+    } catch (e) { toast.error(formatApiError(e)); }
+  };
+
+  const addUser = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await api.post("/admin/users", addForm);
+      toast.success("User created");
+      setShowAdd(false);
+      setAddForm({ name: "", email: "", password: "", role: "user" });
+      load();
+    } catch (e2) { toast.error(formatApiError(e2)); } finally { setSaving(false); }
+  };
+
+  const setPw = async (u) => {
+    if (newPw.length < 6) return toast.error("Password must be at least 6 chars");
+    try {
+      await api.post(`/admin/users/${u.id}/password`, { new_password: newPw });
+      toast.success(`Password updated for ${u.email}`);
+      setShowPwFor(null);
+      setNewPw("");
+    } catch (e) { toast.error(formatApiError(e)); }
+  };
+
+  const badge = (status) => {
+    const map = {
+      pending: "border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B]",
+      active: "border-[#10B981]/40 bg-[#10B981]/10 text-[#10B981]",
+      suspended: "border-[#EF4444]/40 bg-[#EF4444]/10 text-[#EF4444]",
+    };
+    return <span className={`px-2 py-1 text-xs font-bold uppercase tracking-wider border ${map[status] || ""}`}>{status}</span>;
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <div>
+          <p className="ft-overline">USERS</p>
+          <h3 className="font-display text-2xl font-bold tracking-tight mt-1">All accounts</h3>
+        </div>
+        <div className="flex gap-2">
+          <button onClick={load} className="border border-[#262626] px-4 py-2 hover:bg-[#1A1A1A] transition-colors inline-flex items-center gap-2" data-testid="users-refresh"><RefreshCw size={14} /> Refresh</button>
+          <button
+            onClick={() => setShowAdd((s) => !s)}
+            className="bg-[#FF5A1F] text-black px-4 py-2 font-bold inline-flex items-center gap-2 hover:bg-[#E04F1A] transition-colors"
+            data-testid="add-user-toggle"
+          >
+            <UserPlus size={14} /> {showAdd ? "Cancel" : "Add User"}
+          </button>
+        </div>
+      </div>
+
+      {showAdd && (
+        <form onSubmit={addUser} className="ft-card p-6 grid grid-cols-1 md:grid-cols-4 gap-4" data-testid="add-user-form">
+          <FormInput label="Name" value={addForm.name} onChange={(v) => setAddForm({ ...addForm, name: v })} testid="au-name" required />
+          <FormInput label="Email" type="email" value={addForm.email} onChange={(v) => setAddForm({ ...addForm, email: v })} testid="au-email" required />
+          <FormInput label="Password" type="password" value={addForm.password} onChange={(v) => setAddForm({ ...addForm, password: v })} testid="au-password" required />
+          <div>
+            <label className="ft-overline block mb-2">Role</label>
+            <select
+              value={addForm.role}
+              onChange={(e) => setAddForm({ ...addForm, role: e.target.value })}
+              className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] transition-colors"
+              data-testid="au-role"
+            >
+              <option value="user">user</option>
+              <option value="admin">admin</option>
+            </select>
+          </div>
+          <div className="md:col-span-4 flex justify-end">
+            <button type="submit" disabled={saving} className="bg-[#FF5A1F] text-black px-6 py-3 font-bold inline-flex items-center gap-2 hover:bg-[#E04F1A] disabled:opacity-60" data-testid="au-submit">
+              {saving && <Loader2 size={16} className="animate-spin" />} Create
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div className="ft-card p-0 overflow-auto">
+        {loading ? <div className="p-12 text-center text-[#737373]">Loading…</div> : (
+          <table className="w-full" data-testid="users-table">
+            <thead>
+              <tr>
+                {["Name / Email", "Role", "Status", "Actions"].map((h) => (
+                  <th key={h} className="text-left py-4 px-4 text-xs uppercase tracking-wider font-bold text-[#737373] border-b border-[#262626]">{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="font-mono text-sm">
+              {users.map((u) => (
+                <tr key={u.id} className="border-b border-[#262626] hover:bg-[#1A1A1A] transition-colors" data-testid={`user-row-${u.id}`}>
+                  <td className="py-4 px-4">
+                    <div className="text-white font-bold">{u.name}</div>
+                    <div className="text-[#A3A3A3] text-xs">{u.email}</div>
+                  </td>
+                  <td className="py-4 px-4">{u.role}</td>
+                  <td className="py-4 px-4">{badge(u.status || "active")}</td>
+                  <td className="py-4 px-4">
+                    <div className="flex flex-wrap gap-2">
+                      {u.status === "pending" && (
+                        <button onClick={() => act(u, "approve")} className="border border-[#10B981]/40 text-[#10B981] hover:bg-[#10B981] hover:text-black px-3 py-1.5 inline-flex items-center gap-1 transition-colors" data-testid={`approve-user-${u.id}`}>
+                          <Check size={14} /> Approve
+                        </button>
+                      )}
+                      {u.status === "active" && u.role !== "admin" && (
+                        <button onClick={() => act(u, "suspend")} className="border border-[#F59E0B]/40 text-[#F59E0B] hover:bg-[#F59E0B] hover:text-black px-3 py-1.5 inline-flex items-center gap-1 transition-colors" data-testid={`suspend-user-${u.id}`}>
+                          <ShieldOff size={14} /> Suspend
+                        </button>
+                      )}
+                      {u.status === "suspended" && (
+                        <button onClick={() => act(u, "activate")} className="border border-[#10B981]/40 text-[#10B981] hover:bg-[#10B981] hover:text-black px-3 py-1.5 inline-flex items-center gap-1 transition-colors" data-testid={`activate-user-${u.id}`}>
+                          <Shield size={14} /> Activate
+                        </button>
+                      )}
+                      <button onClick={() => { setShowPwFor(u.id); setNewPw(""); }} className="border border-[#262626] text-[#A3A3A3] hover:text-white hover:border-[#FF5A1F] px-3 py-1.5 inline-flex items-center gap-1 transition-colors" data-testid={`setpw-user-${u.id}`}>
+                        <KeyRound size={14} /> Set Password
+                      </button>
+                      {u.role !== "admin" && (
+                        <button onClick={() => remove(u)} className="border border-[#EF4444]/40 text-[#EF4444] hover:bg-[#EF4444] hover:text-white px-3 py-1.5 inline-flex items-center gap-1 transition-colors" data-testid={`delete-user-${u.id}`}>
+                          <Trash2 size={14} /> Delete
+                        </button>
+                      )}
+                    </div>
+                    {showPwFor === u.id && (
+                      <div className="mt-3 flex gap-2 items-center">
+                        <input
+                          type="password"
+                          value={newPw}
+                          onChange={(e) => setNewPw(e.target.value)}
+                          placeholder="new password"
+                          className="bg-[#0A0A0A] border border-[#262626] px-3 py-2 text-white text-xs focus:outline-none focus:border-[#FF5A1F]"
+                          data-testid={`setpw-input-${u.id}`}
+                        />
+                        <button onClick={() => setPw(u)} className="bg-[#FF5A1F] text-black px-3 py-2 text-xs font-bold" data-testid={`setpw-save-${u.id}`}>Save</button>
+                        <button onClick={() => { setShowPwFor(null); setNewPw(""); }} className="border border-[#262626] text-[#A3A3A3] px-2 py-2"><X size={14} /></button>
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ResetsPanel() {
+  const [items, setItems] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [fulfillFor, setFulfillFor] = useState(null);
+  const [newPw, setNewPw] = useState("");
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const { data } = await api.get("/admin/password-resets");
+      setItems(data);
+    } finally { setLoading(false); }
+  };
+  useEffect(() => { load(); }, []);
+
+  const fulfill = async (item) => {
+    if (newPw.length < 6) return toast.error("Password must be at least 6 chars");
+    try {
+      await api.post(`/admin/password-resets/${item.id}/fulfill`, { new_password: newPw });
+      toast.success(`Password set for ${item.email}`);
+      setFulfillFor(null); setNewPw("");
+      load();
+    } catch (e) { toast.error(formatApiError(e)); }
+  };
+
+  const dismiss = async (item) => {
+    try {
+      await api.post(`/admin/password-resets/${item.id}/dismiss`);
+      toast.success("Dismissed");
+      load();
+    } catch (e) { toast.error(formatApiError(e)); }
+  };
+
+  const badge = (status) => {
+    const map = {
+      pending: "border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B]",
+      fulfilled: "border-[#10B981]/40 bg-[#10B981]/10 text-[#10B981]",
+      dismissed: "border-[#737373]/40 bg-[#737373]/10 text-[#737373]",
+    };
+    return <span className={`px-2 py-1 text-xs font-bold uppercase tracking-wider border ${map[status] || ""}`}>{status}</span>;
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between">
+        <div>
+          <p className="ft-overline">RESET REQUESTS</p>
+          <h3 className="font-display text-2xl font-bold tracking-tight mt-1">Forgot-password queue</h3>
+        </div>
+        <button onClick={load} className="border border-[#262626] px-4 py-2 hover:bg-[#1A1A1A] transition-colors inline-flex items-center gap-2" data-testid="resets-refresh"><RefreshCw size={14} /> Refresh</button>
+      </div>
+      <div className="ft-card p-0 overflow-auto">
+        {loading ? <div className="p-12 text-center text-[#737373]">Loading…</div>
+        : items.length === 0 ? <div className="p-12 text-center text-[#A3A3A3]">No reset requests.</div>
+        : (
+          <table className="w-full" data-testid="resets-table">
+            <thead>
+              <tr>
+                {["Email", "Reason", "Requested", "Status", "Actions"].map((h) => (
+                  <th key={h} className="text-left py-4 px-4 text-xs uppercase tracking-wider font-bold text-[#737373] border-b border-[#262626]">{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="font-mono text-sm">
+              {items.map((it) => (
+                <tr key={it.id} className="border-b border-[#262626] hover:bg-[#1A1A1A] transition-colors" data-testid={`reset-row-${it.id}`}>
+                  <td className="py-4 px-4 text-white">{it.email}</td>
+                  <td className="py-4 px-4 text-[#A3A3A3] max-w-md truncate">{it.reason || "—"}</td>
+                  <td className="py-4 px-4 text-[#A3A3A3]">{(it.created_at || "").slice(0, 16).replace("T", " ")}</td>
+                  <td className="py-4 px-4">{badge(it.status)}</td>
+                  <td className="py-4 px-4">
+                    {it.status === "pending" ? (
+                      <div className="flex flex-col gap-2">
+                        <div className="flex gap-2 items-center">
+                          {fulfillFor === it.id ? (
+                            <>
+                              <input
+                                type="password"
+                                value={newPw}
+                                onChange={(e) => setNewPw(e.target.value)}
+                                placeholder="new password"
+                                className="bg-[#0A0A0A] border border-[#262626] px-3 py-2 text-white text-xs focus:outline-none focus:border-[#FF5A1F]"
+                                data-testid={`reset-pw-input-${it.id}`}
+                              />
+                              <button onClick={() => fulfill(it)} className="bg-[#10B981] text-black px-3 py-2 text-xs font-bold" data-testid={`reset-fulfill-save-${it.id}`}>Save</button>
+                              <button onClick={() => { setFulfillFor(null); setNewPw(""); }} className="border border-[#262626] text-[#A3A3A3] px-2 py-2"><X size={14} /></button>
+                            </>
+                          ) : (
+                            <>
+                              <button onClick={() => { setFulfillFor(it.id); setNewPw(""); }} className="border border-[#10B981]/40 text-[#10B981] hover:bg-[#10B981] hover:text-black px-3 py-1.5 inline-flex items-center gap-1 transition-colors" data-testid={`reset-fulfill-${it.id}`}>
+                                <KeyRound size={14} /> Set new password
+                              </button>
+                              <button onClick={() => dismiss(it)} className="border border-[#EF4444]/40 text-[#EF4444] hover:bg-[#EF4444] hover:text-white px-3 py-1.5 inline-flex items-center gap-1 transition-colors" data-testid={`reset-dismiss-${it.id}`}>
+                                <X size={14} /> Dismiss
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <span className="text-[#737373] text-xs">Handled</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function FormInput({ label, value, onChange, type = "text", required, placeholder, testid }) {
+  return (
+    <div>
+      <label className="ft-overline block mb-2">{label}</label>
+      <input
+        type={type}
+        required={required}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+        className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] transition-colors duration-200"
+        data-testid={testid}
+      />
+    </div>
+  );
+}

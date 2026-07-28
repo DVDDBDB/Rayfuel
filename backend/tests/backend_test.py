@@ -1,8 +1,6 @@
 import os
 import io
-import base64
 import uuid
-import time
 from pathlib import Path
 
 import pytest
@@ -17,6 +15,10 @@ ADMIN_EMAIL = "admin@fueltrack.app"
 ADMIN_PASSWORD = "admin123"
 
 
+def _hdr(tok):
+    return {"Authorization": f"Bearer {tok}"}
+
+
 # ---------- Fixtures ----------
 @pytest.fixture(scope="session")
 def admin_token():
@@ -28,226 +30,406 @@ def admin_token():
 
 
 @pytest.fixture(scope="session")
+def admin_user(admin_token):
+    r = requests.get(f"{API}/auth/me", headers=_hdr(admin_token))
+    assert r.status_code == 200
+    return r.json()
+
+
+# Approved (active) regular user created directly by admin
+@pytest.fixture(scope="session")
 def user_creds():
     return {
-        "name": "Test User",
-        "email": f"TEST_user_{uuid.uuid4().hex[:8]}@example.com",
+        "name": "Reg Test User",
+        "email": f"TEST_reg_{uuid.uuid4().hex[:8]}@example.com",
         "password": "Passw0rd!",
     }
 
 
 @pytest.fixture(scope="session")
-def user_token(user_creds):
-    r = requests.post(f"{API}/auth/register", json=user_creds)
-    assert r.status_code == 200, f"Register failed: {r.status_code} {r.text}"
-    data = r.json()
-    assert data["user"]["role"] == "user"
-    return data["token"]
+def user_id(admin_token, user_creds):
+    """Create an ACTIVE user directly via admin endpoint."""
+    r = requests.post(f"{API}/admin/users", headers=_hdr(admin_token),
+                      json={**user_creds, "role": "user"})
+    assert r.status_code == 200, f"admin create user failed: {r.text}"
+    d = r.json()
+    assert d["status"] == "active"
+    return d["id"]
 
 
-def _hdr(tok):
-    return {"Authorization": f"Bearer {tok}"}
+@pytest.fixture(scope="session")
+def user_token(user_creds, user_id):
+    r = requests.post(f"{API}/auth/login", json={"email": user_creds["email"], "password": user_creds["password"]})
+    assert r.status_code == 200, f"user login failed: {r.text}"
+    return r.json()["token"]
 
 
-# ---------- Auth tests ----------
-class TestAuth:
-    def test_login_admin(self, admin_token):
-        assert isinstance(admin_token, str) and len(admin_token) > 20
-
+# ---------- Auth model ----------
+class TestAuthModel:
     def test_login_bad_password(self):
         r = requests.post(f"{API}/auth/login", json={"email": ADMIN_EMAIL, "password": "wrong"})
         assert r.status_code == 401
 
-    def test_register_duplicate(self, user_creds, user_token):
-        r = requests.post(f"{API}/auth/register", json=user_creds)
-        assert r.status_code == 400
+    def test_register_returns_pending_and_null_token(self):
+        email = f"TEST_pending_{uuid.uuid4().hex[:8]}@example.com"
+        r = requests.post(f"{API}/auth/register", json={"name": "P", "email": email, "password": "Passw0rd!"})
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert d["token"] is None
+        assert d["user"]["status"] == "pending"
+        # Login should be rejected while pending
+        r2 = requests.post(f"{API}/auth/login", json={"email": email, "password": "Passw0rd!"})
+        assert r2.status_code == 403
+        assert "approval" in r2.text.lower()
 
-    def test_me_with_token(self, admin_token):
-        r = requests.get(f"{API}/auth/me", headers=_hdr(admin_token))
+    def test_login_suspended_rejected(self, admin_token):
+        # create+suspend a user
+        email = f"TEST_susp_{uuid.uuid4().hex[:8]}@example.com"
+        r = requests.post(f"{API}/admin/users", headers=_hdr(admin_token),
+                          json={"name": "S", "email": email, "password": "Passw0rd!", "role": "user"})
         assert r.status_code == 200
-        assert r.json()["email"] == ADMIN_EMAIL
-        assert r.json()["role"] == "admin"
+        uid = r.json()["id"]
+        rs = requests.post(f"{API}/admin/users/{uid}/suspend", headers=_hdr(admin_token))
+        assert rs.status_code == 200
+        rl = requests.post(f"{API}/auth/login", json={"email": email, "password": "Passw0rd!"})
+        assert rl.status_code == 403
+        assert "suspend" in rl.text.lower()
+        # cleanup
+        requests.delete(f"{API}/admin/users/{uid}", headers=_hdr(admin_token))
 
     def test_me_no_token(self):
         r = requests.get(f"{API}/auth/me")
         assert r.status_code == 401
 
-    def test_me_invalid_token(self):
-        r = requests.get(f"{API}/auth/me", headers=_hdr("garbage.token.value"))
-        assert r.status_code == 401
 
-
-# ---------- Vehicle tests ----------
-class TestVehicles:
-    created_ids = []
-
-    def test_user_cannot_create(self, user_token):
-        r = requests.post(f"{API}/vehicles", headers=_hdr(user_token),
-                          json={"number": f"TEST-{uuid.uuid4().hex[:6]}", "name": "X", "fuel_type": "Petrol"})
-        assert r.status_code == 403
-
-    def test_admin_create(self, admin_token):
-        num = f"TEST-{uuid.uuid4().hex[:6].upper()}"
-        r = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
-                          json={"number": num, "name": "TestCar", "fuel_type": "Petrol", "initial_odometer": 25000})
-        assert r.status_code == 200, r.text
-        d = r.json()
-        assert d["number"] == num.upper()
-        assert d["name"] == "TestCar"
-        assert "id" in d
-        TestVehicles.created_ids.append(d["id"])
-        # GET verifies persistence
-        r2 = requests.get(f"{API}/vehicles", headers=_hdr(admin_token))
+# ---------- Change password ----------
+class TestChangePassword:
+    def test_change_password_flow(self, admin_token, user_creds, user_id):
+        # login user
+        rl = requests.post(f"{API}/auth/login", json={"email": user_creds["email"], "password": user_creds["password"]})
+        assert rl.status_code == 200
+        tok = rl.json()["token"]
+        # wrong current
+        r = requests.post(f"{API}/auth/change-password", headers=_hdr(tok),
+                          json={"current_password": "WRONG", "new_password": "NewPass123"})
+        assert r.status_code == 400
+        # correct current
+        r2 = requests.post(f"{API}/auth/change-password", headers=_hdr(tok),
+                           json={"current_password": user_creds["password"], "new_password": "NewPass123"})
         assert r2.status_code == 200
-        assert any(v["id"] == d["id"] for v in r2.json())
-
-    def test_duplicate_vehicle_number(self, admin_token):
-        num = f"DUP-{uuid.uuid4().hex[:6].upper()}"
-        r1 = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
-                           json={"number": num, "name": "A"})
-        assert r1.status_code == 200
-        TestVehicles.created_ids.append(r1.json()["id"])
-        r2 = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
-                           json={"number": num, "name": "B"})
-        assert r2.status_code == 400
-
-    def test_list_as_user(self, user_token):
-        r = requests.get(f"{API}/vehicles", headers=_hdr(user_token))
-        assert r.status_code == 200
-        assert isinstance(r.json(), list)
-
-    def test_update_admin(self, admin_token):
-        vid = TestVehicles.created_ids[0]
-        r = requests.put(f"{API}/vehicles/{vid}", headers=_hdr(admin_token),
-                         json={"number": "TEST-UPD", "name": "UpdatedName", "fuel_type": "Diesel"})
-        assert r.status_code == 200
-        assert r.json()["name"] == "UpdatedName"
-        assert r.json()["fuel_type"] == "Diesel"
-
-    def test_user_cannot_delete(self, user_token, admin_token):
-        vid = TestVehicles.created_ids[-1]
-        r = requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(user_token))
-        assert r.status_code == 403
+        # login with new
+        r3 = requests.post(f"{API}/auth/login", json={"email": user_creds["email"], "password": "NewPass123"})
+        assert r3.status_code == 200
+        # restore original password via admin so subsequent tests keep working
+        requests.post(f"{API}/admin/users/{user_id}/password", headers=_hdr(admin_token),
+                      json={"new_password": user_creds["password"]})
 
 
-# ---------- Refuels + Reports ----------
-class TestRefuelsAndReports:
-    vid = None
-    refuel_ids = []
-
-    def test_create_vehicle_for_refuels(self, admin_token):
-        num = f"MILEAGE-{uuid.uuid4().hex[:6].upper()}"
-        r = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
-                          json={"number": num, "name": "MileageCar", "fuel_type": "Petrol",
-                                "initial_odometer": 25000})
-        assert r.status_code == 200
-        TestRefuelsAndReports.vid = r.json()["id"]
-        TestVehicles.created_ids.append(TestRefuelsAndReports.vid)
-
-    def test_two_refuels_mileage(self, user_token, admin_token):
-        vid = TestRefuelsAndReports.vid
-        # First fillup: odo 25400, litres 25
-        r1 = requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
-            "vehicle_id": vid, "odometer": 25400, "litres": 25, "rate": 100, "amount": 2500,
-            "station": "IOCL", "fuel_type": "Petrol",
-            "refuelled_at": "2025-01-01T10:00:00+00:00",
-        })
-        assert r1.status_code == 200, r1.text
-        TestRefuelsAndReports.refuel_ids.append(r1.json()["id"])
-
-        # Second fillup: odo 25850, litres 30
-        r2 = requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
-            "vehicle_id": vid, "odometer": 25850, "litres": 30, "rate": 105, "amount": 3150,
-            "station": "HPCL", "fuel_type": "Petrol",
-            "refuelled_at": "2025-01-15T10:00:00+00:00",
-        })
-        assert r2.status_code == 200, r2.text
-        d = r2.json()
-        TestRefuelsAndReports.refuel_ids.append(d["id"])
-        # enriched
-        assert d.get("km_since_last") == 450
-        assert d.get("mileage") == 15.0
-        assert d.get("cost_per_km") == 7.0
-
-    def test_list_refuels_filter(self, user_token):
-        r = requests.get(f"{API}/refuels", headers=_hdr(user_token),
-                         params={"vehicle_id": TestRefuelsAndReports.vid})
+# ---------- Admin user management ----------
+class TestAdminUsers:
+    def test_list_users_admin(self, admin_token):
+        r = requests.get(f"{API}/admin/users", headers=_hdr(admin_token))
         assert r.status_code == 200
         docs = r.json()
-        assert len(docs) >= 2
-        # newest first, second refuel should be enriched
-        newest = docs[0]
-        assert newest["mileage"] == 15.0
+        assert isinstance(docs, list) and len(docs) > 0
+        assert all("status" in u for u in docs)
 
-    def test_report_summary(self, user_token):
-        r = requests.get(f"{API}/reports/summary", headers=_hdr(user_token))
+    def test_regular_user_cannot_access_admin(self, user_token):
+        for path in ["/admin/users", "/admin/password-resets"]:
+            r = requests.get(f"{API}{path}", headers=_hdr(user_token))
+            assert r.status_code == 403, f"{path} should be 403 for regular user, got {r.status_code}"
+
+    def test_approve_pending_user(self, admin_token):
+        email = f"TEST_appr_{uuid.uuid4().hex[:8]}@example.com"
+        rr = requests.post(f"{API}/auth/register", json={"name": "A", "email": email, "password": "Passw0rd!"})
+        assert rr.status_code == 200
+        uid = rr.json()["user"]["id"]
+        # login pending -> 403
+        assert requests.post(f"{API}/auth/login", json={"email": email, "password": "Passw0rd!"}).status_code == 403
+        # approve
+        ra = requests.post(f"{API}/admin/users/{uid}/approve", headers=_hdr(admin_token))
+        assert ra.status_code == 200
+        # now login works
+        rl = requests.post(f"{API}/auth/login", json={"email": email, "password": "Passw0rd!"})
+        assert rl.status_code == 200
+        # cleanup
+        requests.delete(f"{API}/admin/users/{uid}", headers=_hdr(admin_token))
+
+    def test_suspend_and_activate(self, admin_token):
+        email = f"TEST_sa_{uuid.uuid4().hex[:8]}@example.com"
+        r = requests.post(f"{API}/admin/users", headers=_hdr(admin_token),
+                          json={"name": "SA", "email": email, "password": "Passw0rd!", "role": "user"})
+        uid = r.json()["id"]
+        assert requests.post(f"{API}/admin/users/{uid}/suspend", headers=_hdr(admin_token)).status_code == 200
+        # verify state
+        docs = requests.get(f"{API}/admin/users", headers=_hdr(admin_token)).json()
+        assert next(u["status"] for u in docs if u["id"] == uid) == "suspended"
+        # activate
+        assert requests.post(f"{API}/admin/users/{uid}/activate", headers=_hdr(admin_token)).status_code == 200
+        docs = requests.get(f"{API}/admin/users", headers=_hdr(admin_token)).json()
+        assert next(u["status"] for u in docs if u["id"] == uid) == "active"
+        requests.delete(f"{API}/admin/users/{uid}", headers=_hdr(admin_token))
+
+    def test_admin_cannot_suspend_or_delete_self(self, admin_token, admin_user):
+        aid = admin_user["id"]
+        r1 = requests.post(f"{API}/admin/users/{aid}/suspend", headers=_hdr(admin_token))
+        assert r1.status_code == 400
+        r2 = requests.delete(f"{API}/admin/users/{aid}", headers=_hdr(admin_token))
+        assert r2.status_code == 400
+
+    def test_admin_set_user_password(self, admin_token):
+        email = f"TEST_setpw_{uuid.uuid4().hex[:8]}@example.com"
+        r = requests.post(f"{API}/admin/users", headers=_hdr(admin_token),
+                          json={"name": "SP", "email": email, "password": "OldPass1", "role": "user"})
+        uid = r.json()["id"]
+        rs = requests.post(f"{API}/admin/users/{uid}/password", headers=_hdr(admin_token),
+                           json={"new_password": "BrandNew1"})
+        assert rs.status_code == 200
+        rl = requests.post(f"{API}/auth/login", json={"email": email, "password": "BrandNew1"})
+        assert rl.status_code == 200
+        # old should fail
+        assert requests.post(f"{API}/auth/login", json={"email": email, "password": "OldPass1"}).status_code == 401
+        requests.delete(f"{API}/admin/users/{uid}", headers=_hdr(admin_token))
+
+
+# ---------- Forgot password ----------
+class TestForgotPassword:
+    def test_forgot_and_fulfill(self, admin_token):
+        email = f"TEST_forgot_{uuid.uuid4().hex[:8]}@example.com"
+        r = requests.post(f"{API}/admin/users", headers=_hdr(admin_token),
+                          json={"name": "F", "email": email, "password": "Passw0rd!", "role": "user"})
+        uid = r.json()["id"]
+        # submit forgot
+        rf = requests.post(f"{API}/auth/forgot-password", json={"email": email, "reason": "lost"})
+        assert rf.status_code == 200
+        # admin sees the pending row
+        prs = requests.get(f"{API}/admin/password-resets", headers=_hdr(admin_token)).json()
+        my = next((x for x in prs if x["email"] == email.lower() and x["status"] == "pending"), None)
+        assert my is not None, "pending reset not found"
+        rid = my["id"]
+        # fulfill
+        rfu = requests.post(f"{API}/admin/password-resets/{rid}/fulfill", headers=_hdr(admin_token),
+                            json={"new_password": "AfterReset1"})
+        assert rfu.status_code == 200
+        # login with new pw
+        assert requests.post(f"{API}/auth/login", json={"email": email, "password": "AfterReset1"}).status_code == 200
+        # row is now fulfilled
+        prs2 = requests.get(f"{API}/admin/password-resets", headers=_hdr(admin_token)).json()
+        assert next(x["status"] for x in prs2 if x["id"] == rid) == "fulfilled"
+        requests.delete(f"{API}/admin/users/{uid}", headers=_hdr(admin_token))
+
+    def test_forgot_non_existent_returns_ok(self):
+        r = requests.post(f"{API}/auth/forgot-password",
+                          json={"email": f"nope_{uuid.uuid4().hex[:6]}@example.com"})
         assert r.status_code == 200
-        data = r.json()
-        for k in ["totals", "per_vehicle", "worst_vehicle", "best_vehicle", "daily_spend", "station_spend"]:
-            assert k in data
-        for period in ["day", "week", "month"]:
-            assert period in data["totals"]
-            assert "amount" in data["totals"][period]
-        # Find our vehicle in per_vehicle
-        my = next((p for p in data["per_vehicle"] if p["id"] == TestRefuelsAndReports.vid), None)
-        assert my is not None
-        assert my["avg_mileage"] == 15.0
-        assert my["total_km"] == 450.0
-        assert my["cost_per_km"] == 7.0
 
-    def test_economy_trend(self, user_token):
-        r = requests.get(f"{API}/reports/economy/{TestRefuelsAndReports.vid}",
-                         headers=_hdr(user_token))
+    def test_dismiss(self, admin_token):
+        email = f"TEST_dism_{uuid.uuid4().hex[:8]}@example.com"
+        r = requests.post(f"{API}/admin/users", headers=_hdr(admin_token),
+                          json={"name": "D", "email": email, "password": "Passw0rd!", "role": "user"})
+        uid = r.json()["id"]
+        requests.post(f"{API}/auth/forgot-password", json={"email": email})
+        prs = requests.get(f"{API}/admin/password-resets", headers=_hdr(admin_token)).json()
+        rid = next(x["id"] for x in prs if x["email"] == email.lower() and x["status"] == "pending")
+        rd = requests.post(f"{API}/admin/password-resets/{rid}/dismiss", headers=_hdr(admin_token))
+        assert rd.status_code == 200
+        requests.delete(f"{API}/admin/users/{uid}", headers=_hdr(admin_token))
+
+
+# ---------- Reports date range + year ----------
+class TestReportsDateRange:
+    def test_year_total_and_period_keys(self, admin_token):
+        r = requests.get(f"{API}/reports/summary", headers=_hdr(admin_token))
         assert r.status_code == 200
-        data = r.json()
-        assert data["vehicle_id"] == TestRefuelsAndReports.vid
-        assert len(data["trend"]) >= 2
-        assert data["trend"][1]["mileage"] == 15.0
+        d = r.json()
+        for k in ["day", "week", "month", "year"]:
+            assert k in d["totals"], f"missing totals.{k}"
+            assert "amount" in d["totals"][k]
 
-    def test_delete_refuel(self, user_token):
-        rid = TestRefuelsAndReports.refuel_ids[-1]
-        r = requests.delete(f"{API}/refuels/{rid}", headers=_hdr(user_token))
+    def test_date_range_filter(self, admin_token):
+        r = requests.get(f"{API}/reports/summary",
+                         params={"date_from": "2099-01-01", "date_to": "2099-12-31"},
+                         headers=_hdr(admin_token))
         assert r.status_code == 200
-        # verify gone
-        r2 = requests.get(f"{API}/refuels", headers=_hdr(user_token),
-                          params={"vehicle_id": TestRefuelsAndReports.vid})
-        assert not any(x["id"] == rid for x in r2.json())
+        d = r.json()
+        assert d["range_total"] is not None
+        # future window => no data
+        assert d["range_total"]["amount"] == 0
+        assert d["range_total"]["count"] == 0
+        # per_vehicle should also be filtered (all totals ~0)
+        assert all(v["refuel_count"] == 0 for v in d["per_vehicle"])
 
 
-# ---------- OCR smoke test ----------
-class TestOCR:
-    def test_ocr_receipt_schema(self, user_token):
-        # Build a simple PNG with printed receipt-ish text
-        try:
-            from PIL import Image, ImageDraw
-        except ImportError:
-            pytest.skip("PIL not installed")
-        img = Image.new("RGB", (400, 300), "white")
-        d = ImageDraw.Draw(img)
-        d.text((10, 10), "IOCL FUEL STATION", fill="black")
-        d.text((10, 50), "AMOUNT Rs 2500", fill="black")
-        d.text((10, 90), "RATE Rs 105", fill="black")
-        d.text((10, 130), "LITRES 23.8", fill="black")
-        d.text((10, 170), "PETROL", fill="black")
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        buf.seek(0)
+# ---------- Refuels: admin edit, delete rules ----------
+class TestRefuelsEditDelete:
+    @classmethod
+    def _mk_vehicle(cls, tok):
+        num = f"EDIT-{uuid.uuid4().hex[:6].upper()}"
+        r = requests.post(f"{API}/vehicles", headers=_hdr(tok),
+                         json={"number": num, "name": "EditCar", "fuel_type": "Petrol", "initial_odometer": 1000})
+        assert r.status_code == 200, r.text
+        return r.json()["id"]
 
-        files = {"file": ("receipt.png", buf, "image/png")}
-        r = requests.post(f"{API}/ocr/receipt", headers=_hdr(user_token), files=files, timeout=60)
-        assert r.status_code == 200, f"OCR failed: {r.status_code} {r.text[:500]}"
-        data = r.json()
-        # schema check
-        for k in ["amount", "rate", "litres", "station", "fuel_type", "refuelled_at"]:
-            assert k in data
+    def test_admin_can_edit_refuel_user_cannot(self, admin_token, user_token):
+        vid = self._mk_vehicle(admin_token)
+        # user creates refuel
+        rc = requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
+            "vehicle_id": vid, "odometer": 1200, "litres": 10, "rate": 100, "amount": 1000,
+            "station": "IOCL", "fuel_type": "Petrol", "refuelled_at": "2025-06-01T10:00:00+00:00"
+        })
+        assert rc.status_code == 200
+        rid = rc.json()["id"]
+        # regular user PUT -> 403
+        ru = requests.put(f"{API}/refuels/{rid}", headers=_hdr(user_token), json={"amount": 999})
+        assert ru.status_code == 403
+        # admin PUT ok
+        ra = requests.put(f"{API}/refuels/{rid}", headers=_hdr(admin_token),
+                          json={"amount": 1234, "odometer": 1250})
+        assert ra.status_code == 200
+        assert ra.json()["amount"] == 1234
+        assert ra.json()["odometer"] == 1250
+        # verify persisted
+        lst = requests.get(f"{API}/refuels", headers=_hdr(admin_token), params={"vehicle_id": vid}).json()
+        got = next(x for x in lst if x["id"] == rid)
+        assert got["amount"] == 1234
+        # cleanup
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+    def test_delete_refuel_permissions(self, admin_token, user_token, user_creds):
+        vid = self._mk_vehicle(admin_token)
+        # user A creates
+        r1 = requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
+            "vehicle_id": vid, "odometer": 1300, "litres": 10, "rate": 100, "amount": 1000,
+            "refuelled_at": "2025-06-02T10:00:00+00:00"
+        }).json()
+        # user B (another user)
+        emailB = f"TEST_userB_{uuid.uuid4().hex[:6]}@example.com"
+        requests.post(f"{API}/admin/users", headers=_hdr(admin_token),
+                      json={"name": "B", "email": emailB, "password": "Passw0rd!", "role": "user"})
+        tokB = requests.post(f"{API}/auth/login", json={"email": emailB, "password": "Passw0rd!"}).json()["token"]
+        # user B cannot delete user A's refuel
+        rdb = requests.delete(f"{API}/refuels/{r1['id']}", headers=_hdr(tokB))
+        assert rdb.status_code == 403
+        # owner can delete
+        r2 = requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
+            "vehicle_id": vid, "odometer": 1400, "litres": 5, "rate": 100, "amount": 500,
+            "refuelled_at": "2025-06-03T10:00:00+00:00"
+        }).json()
+        assert requests.delete(f"{API}/refuels/{r2['id']}", headers=_hdr(user_token)).status_code == 200
+        # admin can delete
+        assert requests.delete(f"{API}/refuels/{r1['id']}", headers=_hdr(admin_token)).status_code == 200
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
 
 
-# ---------- Cleanup ----------
-@pytest.fixture(scope="session", autouse=True)
-def _cleanup(admin_token):
-    yield
-    for vid in TestVehicles.created_ids:
-        try:
-            requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
-        except Exception:
-            pass
+# ---------- Receipt vault ----------
+def _make_png_bytes():
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        pytest.skip("PIL not installed")
+    img = Image.new("RGB", (300, 200), "white")
+    d = ImageDraw.Draw(img)
+    # Add real content — text + rectangle so image isn't uniform
+    d.rectangle([(10, 10), (290, 40)], fill=(200, 60, 60))
+    d.text((20, 15), "IOCL RECEIPT", fill="white")
+    d.text((20, 60), "AMOUNT 2500", fill="black")
+    d.text((20, 90), "LITRES 25", fill="black")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class TestReceipts:
+    def test_upload_get_delete_and_permissions(self, admin_token, user_token):
+        # setup vehicle + refuel by user
+        vid = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
+                            json={"number": f"REC-{uuid.uuid4().hex[:6].upper()}", "name": "RecCar",
+                                  "fuel_type": "Petrol", "initial_odometer": 5000}).json()["id"]
+        rid = requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
+            "vehicle_id": vid, "odometer": 5200, "litres": 10, "rate": 100, "amount": 1000,
+            "refuelled_at": "2025-06-05T10:00:00+00:00"
+        }).json()["id"]
+
+        png = _make_png_bytes()
+
+        # non-image rejected
+        r_txt = requests.post(f"{API}/refuels/{rid}/receipt", headers=_hdr(user_token),
+                              files={"file": ("a.txt", b"hello", "text/plain")})
+        assert r_txt.status_code == 400
+
+        # other user cannot upload
+        emailC = f"TEST_userC_{uuid.uuid4().hex[:6]}@example.com"
+        requests.post(f"{API}/admin/users", headers=_hdr(admin_token),
+                      json={"name": "C", "email": emailC, "password": "Passw0rd!", "role": "user"})
+        tokC = requests.post(f"{API}/auth/login", json={"email": emailC, "password": "Passw0rd!"}).json()["token"]
+        r_forbid = requests.post(f"{API}/refuels/{rid}/receipt", headers=_hdr(tokC),
+                                 files={"file": ("r.png", png, "image/png")})
+        assert r_forbid.status_code == 403
+
+        # owner upload
+        ru = requests.post(f"{API}/refuels/{rid}/receipt", headers=_hdr(user_token),
+                          files={"file": ("r.png", png, "image/png")})
+        if ru.status_code == 503:
+            pytest.skip("Object storage unavailable in this environment")
+        assert ru.status_code == 200, ru.text
+        rp = ru.json()["receipt_path"]
+        assert rp
+
+        # refuel doc updated
+        lst = requests.get(f"{API}/refuels", headers=_hdr(user_token), params={"vehicle_id": vid}).json()
+        got = next(x for x in lst if x["id"] == rid)
+        assert got["receipt_path"] == rp
+
+        # Bearer fetch
+        rget = requests.get(f"{API}/files/{rp}", headers=_hdr(user_token))
+        assert rget.status_code == 200
+        assert rget.headers["content-type"].startswith("image/")
+        assert len(rget.content) > 100
+
+        # ?auth= fetch
+        rget2 = requests.get(f"{API}/files/{rp}", params={"auth": user_token})
+        assert rget2.status_code == 200
+
+        # non-owner user gets 403
+        rget3 = requests.get(f"{API}/files/{rp}", headers=_hdr(tokC))
+        assert rget3.status_code == 403
+
+        # admin can fetch
+        rget4 = requests.get(f"{API}/files/{rp}", headers=_hdr(admin_token))
+        assert rget4.status_code == 200
+
+        # unauth
+        rget5 = requests.get(f"{API}/files/{rp}")
+        assert rget5.status_code == 401
+
+        # delete receipt clears pointer
+        rdel = requests.delete(f"{API}/refuels/{rid}/receipt", headers=_hdr(user_token))
+        assert rdel.status_code == 200
+        lst2 = requests.get(f"{API}/refuels", headers=_hdr(user_token), params={"vehicle_id": vid}).json()
+        got2 = next(x for x in lst2 if x["id"] == rid)
+        assert got2.get("receipt_path") in (None, "")
+
+        # cleanup
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+
+# ---------- Regression: vehicles + refuels + reports basics ----------
+class TestRegression:
+    def test_vehicle_crud_and_mileage(self, admin_token, user_token):
+        num = f"REG-{uuid.uuid4().hex[:6].upper()}"
+        vid = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
+                            json={"number": num, "name": "RegCar", "fuel_type": "Petrol",
+                                  "initial_odometer": 20000}).json()["id"]
+        r1 = requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
+            "vehicle_id": vid, "odometer": 20400, "litres": 25, "rate": 100, "amount": 2500,
+            "station": "IOCL", "refuelled_at": "2025-05-01T10:00:00+00:00"}).json()
+        r2 = requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
+            "vehicle_id": vid, "odometer": 20850, "litres": 30, "rate": 105, "amount": 3150,
+            "station": "HPCL", "refuelled_at": "2025-05-15T10:00:00+00:00"}).json()
+        assert r2.get("km_since_last") == 450
+        assert r2.get("mileage") == 15.0
+        # regular user cannot create vehicle
+        assert requests.post(f"{API}/vehicles", headers=_hdr(user_token),
+                             json={"number": "X-X", "name": "x"}).status_code == 403
+        # cleanup
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))

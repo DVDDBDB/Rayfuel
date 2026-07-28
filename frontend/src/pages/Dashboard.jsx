@@ -57,14 +57,15 @@ export default function Dashboard() {
       </div>
 
       {/* Bento grid */}
-      <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-6">
+      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4 sm:gap-6">
         <StatCard label="SPENT TODAY" value={INR(t.day?.amount)} sub={`${t.day?.count ?? 0} refuels`} icon={<Fuel size={16} />} testid="stat-today" />
         <StatCard label="LAST 7 DAYS" value={INR(t.week?.amount)} sub={`${(t.week?.litres ?? 0).toFixed(1)} L`} icon={<TrendingUp size={16} />} testid="stat-week" />
         <StatCard label="LAST 30 DAYS" value={INR(t.month?.amount)} sub={`${t.month?.count ?? 0} refuels`} icon={<ArrowUpRight size={16} />} testid="stat-month" />
+        <StatCard label="THIS YEAR" value={INR(t.year?.amount)} sub={`${(t.year?.litres ?? 0).toFixed(1)} L · ${t.year?.count ?? 0} fills`} icon={<TrendingUp size={16} />} testid="stat-year" />
         <StatCard label="VEHICLES" value={vehicles.length} sub={vehicles.length === 0 ? "Add one to begin" : "Under tracking"} icon={<Car size={16} />} testid="stat-vehicles" />
 
         {/* Spend trend */}
-        <div className="ft-card p-6 md:col-span-2 lg:col-span-3 row-span-2" data-testid="chart-spend-trend">
+        <div className="ft-card p-6 md:col-span-3 lg:col-span-4 row-span-2" data-testid="chart-spend-trend">
           <div className="flex items-center justify-between mb-4">
             <div>
               <p className="ft-overline">SPEND TREND · 30D</p>

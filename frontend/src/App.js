@@ -11,6 +11,8 @@ import Refuels from "@/pages/Refuels";
 import NewRefuel from "@/pages/NewRefuel";
 import Reports from "@/pages/Reports";
 import VehicleDetail from "@/pages/VehicleDetail";
+import Settings from "@/pages/Settings";
+import ForgotPassword from "@/pages/ForgotPassword";
 import { Toaster } from "@/components/ui/sonner";
 
 function ProtectedShell({ children, adminOnly }) {
@@ -28,6 +30,8 @@ function App() {
         <Routes>
           <Route path="/login" element={<Login />} />
           <Route path="/register" element={<Register />} />
+          <Route path="/forgot" element={<ForgotPassword />} />
+          <Route path="/settings" element={<ProtectedShell><Settings /></ProtectedShell>} />
           <Route path="/" element={<ProtectedShell><Dashboard /></ProtectedShell>} />
           <Route path="/refuels" element={<ProtectedShell><Refuels /></ProtectedShell>} />
           <Route path="/new" element={<ProtectedShell><NewRefuel /></ProtectedShell>} />

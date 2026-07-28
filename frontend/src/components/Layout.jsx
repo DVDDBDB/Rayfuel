@@ -1,6 +1,6 @@
 import { NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
-import { Gauge, LogOut, Fuel, LayoutDashboard, ClipboardList, BarChart3, Car, Plus } from "lucide-react";
+import { Gauge, LogOut, Fuel, LayoutDashboard, ClipboardList, BarChart3, Car, Plus, Settings as SettingsIcon } from "lucide-react";
 import OfflineIndicator from "@/components/OfflineIndicator";
 
 const linkBase =
@@ -46,6 +46,9 @@ export default function Layout({ children }) {
                 <Car size={16} /> Vehicles
               </NavLink>
             )}
+            <NavLink to="/settings" className={linkClass} data-testid="nav-settings">
+              <SettingsIcon size={16} /> Settings
+            </NavLink>
           </nav>
           <div className="flex items-center gap-3">
             <OfflineIndicator />

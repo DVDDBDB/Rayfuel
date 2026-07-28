@@ -18,9 +18,15 @@ export default function Register() {
     setErr("");
     setLoading(true);
     try {
-      await register(name, email, password);
-      toast.success("Account created");
-      navigate("/");
+      const res = await register(name, email, password);
+      // If backend returned a token, user was logged in. Otherwise show pending message.
+      if (res && res.token) {
+        toast.success("Account created");
+        navigate("/");
+      } else {
+        toast.success("Registered — awaiting admin approval");
+        navigate("/login");
+      }
     } catch (e2) {
       const msg = formatApiError(e2);
       setErr(msg);

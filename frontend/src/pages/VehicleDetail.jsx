@@ -7,6 +7,7 @@ import {
 } from "recharts";
 import { ArrowLeft, Download, Fuel, Gauge, TrendingUp, Trash2, Plus, Car } from "lucide-react";
 import { toast } from "sonner";
+import ReceiptViewer, { ReceiptEmpty } from "@/components/ReceiptViewer";
 
 const INR = (n) => `₹${(n ?? 0).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
 
@@ -218,7 +219,7 @@ export default function VehicleDetail() {
           <table className="w-full" data-testid="vehicle-timeline-table">
             <thead>
               <tr>
-                {["Date", "Odometer", "Litres", "Rate", "Amount", "Km Since", "Mileage", "₹/km", "Station", ""].map((h) => (
+                {["Date", "Odometer", "Litres", "Rate", "Amount", "Km Since", "Mileage", "₹/km", "Station", "Receipt", ""].map((h) => (
                   <th key={h} className="text-left py-4 px-3 text-xs uppercase tracking-wider font-bold text-[#737373] border-b border-[#262626]">{h}</th>
                 ))}
               </tr>
@@ -235,6 +236,7 @@ export default function VehicleDetail() {
                   <td className="py-3 px-3 text-right text-[#FF5A1F]">{r.mileage ? `${r.mileage} km/l` : <span className="text-[#737373]">—</span>}</td>
                   <td className="py-3 px-3 text-right">{r.cost_per_km ? `₹${r.cost_per_km}` : <span className="text-[#737373]">—</span>}</td>
                   <td className="py-3 px-3 text-[#A3A3A3]">{r.station || "—"}</td>
+                  <td className="py-3 px-3">{r.receipt_path ? <ReceiptViewer path={r.receipt_path} /> : <ReceiptEmpty />}</td>
                   <td className="py-3 px-3 text-right">
                     <button
                       onClick={() => remove(r)}

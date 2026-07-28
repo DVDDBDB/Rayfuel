@@ -119,6 +119,10 @@ export default function Login() {
             <Link to="/register" className="text-[#FF5A1F] hover:underline" data-testid="link-register">
               Create one
             </Link>
+            <span className="mx-2 text-[#404040]">·</span>
+            <Link to="/forgot" className="text-[#FF5A1F] hover:underline" data-testid="link-forgot">
+              Forgot password?
+            </Link>
           </p>
           <p className="mt-8 text-[#737373] text-xs font-mono">
             Demo admin: admin@fueltrack.app / admin123
