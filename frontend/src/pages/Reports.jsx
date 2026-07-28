@@ -4,58 +4,23 @@ import { api } from "@/lib/api";
 import {
   BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend,
 } from "recharts";
-import { AlertTriangle, TrendingUp, Fuel, Gauge, Calendar, RefreshCw } from "lucide-react";
+import { AlertTriangle, TrendingUp, Fuel, Gauge } from "lucide-react";
+import DateRangePicker, { useDateRange } from "@/components/DateRangePicker";
 
 const INR = (n) => `₹${(n ?? 0).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
-
-const PRESETS = [
-  { key: "7", label: "7D", days: 7 },
-  { key: "30", label: "30D", days: 30 },
-  { key: "90", label: "90D", days: 90 },
-  { key: "365", label: "1Y", days: 365 },
-  { key: "ytd", label: "YTD" },
-  { key: "custom", label: "Custom" },
-];
-
-function isoDate(d) {
-  return d.toISOString().slice(0, 10);
-}
 
 export default function Reports() {
   const [summary, setSummary] = useState(null);
   const [economy, setEconomy] = useState(null);
   const [selectedVehicle, setSelectedVehicle] = useState("");
   const [loading, setLoading] = useState(true);
-  const [preset, setPreset] = useState("30");
-  const [from, setFrom] = useState("");
-  const [to, setTo] = useState("");
   const navigate = useNavigate();
-
-  const currentRange = () => {
-    const now = new Date();
-    if (preset === "custom") {
-      return { from, to };
-    }
-    if (preset === "ytd") {
-      return { from: `${now.getUTCFullYear()}-01-01`, to: isoDate(now) };
-    }
-    const days = Number(preset);
-    if (!Number.isNaN(days)) {
-      const d = new Date(now);
-      d.setUTCDate(d.getUTCDate() - days);
-      return { from: isoDate(d), to: isoDate(now) };
-    }
-    return { from: "", to: "" };
-  };
+  const range = useDateRange("30");
 
   const fetchSummary = async () => {
     setLoading(true);
-    const { from: f, to: t } = currentRange();
     try {
-      const params = {};
-      if (f) params.date_from = f;
-      if (t) params.date_to = t;
-      const { data } = await api.get("/reports/summary", { params });
+      const { data } = await api.get("/reports/summary", { params: range.params });
       setSummary(data);
       if (!selectedVehicle && data.per_vehicle?.[0]) setSelectedVehicle(data.per_vehicle[0].id);
     } finally {
@@ -63,15 +28,15 @@ export default function Reports() {
     }
   };
 
-  useEffect(() => { fetchSummary(); /* eslint-disable-next-line */ }, [preset, from, to]);
+  useEffect(() => { fetchSummary(); /* eslint-disable-next-line */ }, [range.preset, range.from, range.to]);
 
   useEffect(() => {
     if (!selectedVehicle) return;
     (async () => {
-      const { data } = await api.get(`/reports/economy/${selectedVehicle}`);
+      const { data } = await api.get(`/reports/economy/${selectedVehicle}`, { params: range.params });
       setEconomy(data);
     })();
-  }, [selectedVehicle]);
+  }, [selectedVehicle, range.preset, range.from, range.to]);
 
   if (loading && !summary) return <div className="text-[#737373]">Loading reports…</div>;
 
@@ -89,32 +54,16 @@ export default function Reports() {
       </div>
 
       {/* Date range control */}
-      <div className="ft-card p-4 sm:p-5 flex items-center flex-wrap gap-3" data-testid="date-range-panel">
-        <Calendar size={16} className="text-[#FF5A1F]" />
-        <span className="ft-overline">DATE RANGE</span>
-        <div className="flex gap-1 flex-wrap">
-          {PRESETS.map((p) => (
-            <button
-              key={p.key}
-              onClick={() => setPreset(p.key)}
-              className={`px-3 py-1.5 text-xs font-bold uppercase tracking-wider border transition-colors duration-200 ${preset === p.key ? "bg-[#FF5A1F] text-black border-[#FF5A1F]" : "border-[#262626] text-[#A3A3A3] hover:text-white hover:border-[#FF5A1F]"}`}
-              data-testid={`preset-${p.key}`}
-            >
-              {p.label}
-            </button>
-          ))}
-        </div>
-        {preset === "custom" && (
-          <div className="flex gap-2 items-center flex-wrap">
-            <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className="bg-[#0A0A0A] border border-[#262626] px-3 py-1.5 font-mono text-white text-xs focus:outline-none focus:border-[#FF5A1F]" data-testid="range-from" />
-            <span className="text-[#737373]">→</span>
-            <input type="date" value={to} onChange={(e) => setTo(e.target.value)} className="bg-[#0A0A0A] border border-[#262626] px-3 py-1.5 font-mono text-white text-xs focus:outline-none focus:border-[#FF5A1F]" data-testid="range-to" />
-          </div>
-        )}
-        <button onClick={fetchSummary} className="ml-auto border border-[#262626] hover:border-[#FF5A1F] text-[#A3A3A3] hover:text-white px-3 py-1.5 inline-flex items-center gap-2 text-xs transition-colors" data-testid="refresh-reports">
-          <RefreshCw size={14} /> Refresh
-        </button>
-      </div>
+      <DateRangePicker
+        preset={range.preset}
+        setPreset={range.setPreset}
+        from={range.from}
+        setFrom={range.setFrom}
+        to={range.to}
+        setTo={range.setTo}
+        onRefresh={fetchSummary}
+        testidPrefix=""
+      />
 
       {/* Range totals + year */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 sm:gap-6">
@@ -236,10 +185,35 @@ export default function Reports() {
             data-testid="economy-vehicle-select"
           >
             {per.map((p) => (
-              <option key={p.id} value={p.id}>{p.number} · {p.name}</option>
+              <option key={p.id} value={p.id}>{`${p.number} · ${p.name}`}</option>
             ))}
           </select>
         </div>
+
+        {/* Period averages */}
+        {economy?.averages && (
+          <div className="grid grid-cols-3 gap-3 mb-6" data-testid="economy-averages">
+            {[
+              { key: "week", label: "1W AVG" },
+              { key: "month", label: "1M AVG" },
+              { key: "year", label: "1Y AVG" },
+            ].map((w) => {
+              const a = economy.averages[w.key];
+              return (
+                <div key={w.key} className="border border-[#262626] bg-[#0A0A0A] p-4" data-testid={`avg-${w.key}`}>
+                  <p className="ft-overline text-[#737373]">{w.label}</p>
+                  <p className="font-mono text-xl font-medium mt-2 text-[#FF5A1F]">
+                    {a?.mileage != null ? `${a.mileage} km/l` : "—"}
+                  </p>
+                  <p className="text-xs text-[#737373] mt-1">
+                    {a ? `${a.count} fills · ${a.km.toFixed(0)} km` : "not enough data"}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
         <div className="h-72">
           {economy?.trend?.filter((t) => t.mileage != null).length ? (
             <ResponsiveContainer>

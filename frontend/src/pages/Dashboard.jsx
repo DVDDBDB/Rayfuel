@@ -4,7 +4,7 @@ import { api } from "@/lib/api";
 import {
   LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, CartesianGrid,
 } from "recharts";
-import { ArrowUpRight, Fuel, TrendingDown, TrendingUp, Car, Plus, AlertTriangle } from "lucide-react";
+import { ArrowUpRight, Fuel, TrendingDown, TrendingUp, Car, Plus, AlertTriangle, Sparkles, Award, MapPin } from "lucide-react";
 
 const INR = (n) => `₹${(n ?? 0).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
 
@@ -12,19 +12,22 @@ export default function Dashboard() {
   const [summary, setSummary] = useState(null);
   const [recent, setRecent] = useState([]);
   const [vehicles, setVehicles] = useState([]);
+  const [recap, setRecap] = useState(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     (async () => {
       try {
-        const [s, r, v] = await Promise.all([
+        const [s, r, v, w] = await Promise.all([
           api.get("/reports/summary"),
           api.get("/refuels", { params: { limit: 6 } }),
           api.get("/vehicles"),
+          api.get("/reports/weekly-recap"),
         ]);
         setSummary(s.data);
         setRecent(r.data);
         setVehicles(v.data);
+        setRecap(w.data);
       } finally {
         setLoading(false);
       }
@@ -97,6 +100,9 @@ export default function Dashboard() {
         <WorstCard vehicle={summary?.worst_vehicle} />
         <BestCard vehicle={summary?.best_vehicle} />
       </div>
+
+      {/* Weekly recap */}
+      {recap && !recap.empty && <WeeklyRecap recap={recap} />}
 
       {/* Recent Refuels */}
       <div className="ft-card p-6">
@@ -258,6 +264,67 @@ function EmptyState({ loading }) {
           </Link>
         </>
       )}
+    </div>
+  );
+}
+
+const INRfull = (n) => `₹${(n ?? 0).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
+
+function WeeklyRecap({ recap }) {
+  const start = (recap.period_start || "").slice(0, 10);
+  const end = (recap.period_end || "").slice(0, 10);
+  return (
+    <div className="ft-card p-6 sm:p-8 relative overflow-hidden" data-testid="weekly-recap-card">
+      <div className="absolute -top-16 -right-16 w-56 h-56 rounded-full bg-[#FF5A1F]/10 blur-3xl pointer-events-none" />
+      <div className="flex items-start gap-4 flex-wrap">
+        <div className="flex-1 min-w-[220px]">
+          <p className="ft-overline text-[#FF5A1F] flex items-center gap-2"><Sparkles size={14} /> WEEKLY RECAP</p>
+          <h3 className="font-display text-3xl font-black tracking-tighter mt-2">Last 7 days</h3>
+          <p className="text-[#737373] font-mono text-xs mt-1">{start} → {end}</p>
+        </div>
+        <div className="flex-1 grid grid-cols-2 sm:grid-cols-3 gap-4 min-w-[280px]">
+          <RecapMetric label="Total spent" value={INRfull(recap.total_amount)} />
+          <RecapMetric label="Total km" value={`${Math.round(recap.total_km || 0).toLocaleString()}`} suffix="km" />
+          <RecapMetric label="Refuels" value={recap.refuel_count} />
+        </div>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mt-6">
+        {recap.best_vehicle && (
+          <Link to={`/vehicles/${recap.best_vehicle.id}`} className="border border-[#10B981]/40 bg-[#10B981]/5 p-4 hover:border-[#10B981] transition-colors" data-testid="recap-best">
+            <p className="ft-overline text-[#10B981] flex items-center gap-2"><Award size={12} /> BEST MILEAGE</p>
+            <p className="font-display text-xl font-bold mt-2">{recap.best_vehicle.number}</p>
+            <p className="text-[#A3A3A3] text-xs">{recap.best_vehicle.name}</p>
+            <p className="ft-metric mt-2 text-[#10B981] text-xl">{recap.best_vehicle.mileage} km/l</p>
+          </Link>
+        )}
+        {recap.worst_vehicle && recap.worst_vehicle.id !== recap.best_vehicle?.id && (
+          <Link to={`/vehicles/${recap.worst_vehicle.id}`} className="border border-[#EF4444]/40 bg-[#EF4444]/5 p-4 hover:border-[#EF4444] transition-colors" data-testid="recap-worst">
+            <p className="ft-overline text-[#EF4444] flex items-center gap-2"><AlertTriangle size={12} /> WORST MILEAGE</p>
+            <p className="font-display text-xl font-bold mt-2">{recap.worst_vehicle.number}</p>
+            <p className="text-[#A3A3A3] text-xs">{recap.worst_vehicle.name}</p>
+            <p className="ft-metric mt-2 text-[#EF4444] text-xl">{recap.worst_vehicle.mileage} km/l</p>
+          </Link>
+        )}
+        {recap.top_station && (
+          <div className="border border-[#262626] p-4" data-testid="recap-top-station">
+            <p className="ft-overline flex items-center gap-2"><MapPin size={12} className="text-[#FF5A1F]" /> TOP STATION</p>
+            <p className="font-display text-xl font-bold mt-2 truncate">{recap.top_station.station}</p>
+            <p className="text-[#A3A3A3] text-xs">Most spent this week</p>
+            <p className="ft-metric mt-2 text-[#FF5A1F] text-xl">{INRfull(recap.top_station.amount)}</p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function RecapMetric({ label, value, suffix }) {
+  return (
+    <div>
+      <p className="ft-overline">{label}</p>
+      <p className="font-mono text-2xl font-medium mt-2 text-white">
+        {value} {suffix && <span className="text-[#737373] text-sm">{suffix}</span>}
+      </p>
     </div>
   );
 }

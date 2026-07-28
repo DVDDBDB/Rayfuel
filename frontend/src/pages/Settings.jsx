@@ -414,8 +414,12 @@ function FuelPricesPanel() {
   const [prices, setPrices] = useState({});
   const [city, setCity] = useState("Ahmedabad");
   const [updatedAt, setUpdatedAt] = useState(null);
+  const [lastSyncAt, setLastSyncAt] = useState(null);
+  const [lastSyncStatus, setLastSyncStatus] = useState(null);
+  const [syncSource, setSyncSource] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [syncing, setSyncing] = useState(false);
 
   const load = async () => {
     setLoading(true);
@@ -424,6 +428,9 @@ function FuelPricesPanel() {
       setPrices(data.prices || {});
       setCity(data.city || "Ahmedabad");
       setUpdatedAt(data.updated_at);
+      setLastSyncAt(data.last_sync_at);
+      setLastSyncStatus(data.last_sync_status);
+      setSyncSource(data.sync_source);
     } finally { setLoading(false); }
   };
   useEffect(() => { load(); }, []);
@@ -444,6 +451,16 @@ function FuelPricesPanel() {
     } catch (e) { toast.error(formatApiError(e)); } finally { setSaving(false); }
   };
 
+  const syncNow = async () => {
+    setSyncing(true);
+    try {
+      const { data } = await api.post("/settings/fuel-prices/sync");
+      if (data.ok) toast.success(`Synced ${data.synced?.length || 0} fuel(s) from live feed`);
+      else toast.error("Sync failed — feed unreachable");
+      load();
+    } catch (e) { toast.error(formatApiError(e)); } finally { setSyncing(false); }
+  };
+
   if (loading) return <div className="text-[#737373]">Loading…</div>;
 
   const keys = ["Petrol", "Diesel", "CNG", "EV"];
@@ -455,12 +472,28 @@ function FuelPricesPanel() {
           <p className="ft-overline">PREVAILING RATES</p>
           <h3 className="font-display text-2xl font-bold tracking-tight mt-1">Fuel prices auto-fill</h3>
           <p className="text-[#A3A3A3] text-sm mt-1">
-            Used to pre-fill the rate on New Refuel when the receipt doesn't tell us. Update these when pump prices change.
+            Used to pre-fill the rate on New Refuel when the receipt doesn't tell us. Synced from goodreturns.in every morning.
           </p>
         </div>
-        {updatedAt && (
-          <div className="text-xs text-[#737373] font-mono">Updated {updatedAt.slice(0, 16).replace("T", " ")}</div>
-        )}
+        <div className="flex flex-col items-end gap-2">
+          <button
+            onClick={syncNow}
+            disabled={syncing}
+            className="bg-[#3B82F6] text-white px-4 py-2 font-bold inline-flex items-center gap-2 hover:bg-[#2563EB] transition-colors disabled:opacity-60"
+            data-testid="fp-sync-now"
+          >
+            {syncing ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />} Sync Now
+          </button>
+          {lastSyncAt && (
+            <div className="text-xs text-[#737373] font-mono text-right" data-testid="fp-sync-status">
+              Last synced {lastSyncAt.slice(0, 16).replace("T", " ")}
+              {lastSyncStatus && <div>· {lastSyncStatus}{syncSource ? ` · ${syncSource}` : ""}</div>}
+            </div>
+          )}
+          {updatedAt && (
+            <div className="text-xs text-[#737373] font-mono">Edited {updatedAt.slice(0, 16).replace("T", " ")}</div>
+          )}
+        </div>
       </div>
 
       <div className="ft-card p-6 space-y-5" data-testid="fuel-prices-panel">

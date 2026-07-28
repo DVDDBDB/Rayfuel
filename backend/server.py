@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
+import asyncio
 import os
 import uuid
 import base64
@@ -485,11 +486,77 @@ DEFAULT_FUEL_PRICES = {
 }
 
 
+def _scrape_price(url: str) -> Optional[float]:
+    try:
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0 FuelTrack"}, timeout=15)
+        r.raise_for_status()
+        html = r.text
+        # Look for the first ₹XX.XX or Rs XX.XX pattern that appears near "per litre"
+        m = re.search(r"(?:₹|Rs\.?\s*)\s*([0-9]{2,3}\.[0-9]{1,2})", html)
+        if m:
+            return float(m.group(1))
+    except Exception as e:
+        logger.warning("scrape %s failed: %s", url, e)
+    return None
+
+
+def _sync_fuel_prices_sync(city: str = "Ahmedabad") -> dict:
+    """Blocking scrape helper — call inside run_in_executor from async code."""
+    city_slug = city.lower().replace(" ", "-")
+    sources = {
+        "Petrol": f"https://www.goodreturns.in/petrol-price-in-{city_slug}.html",
+        "Diesel": f"https://www.goodreturns.in/diesel-price-in-{city_slug}.html",
+        "CNG": "https://www.goodreturns.in/cng-price.html",
+    }
+    out = {}
+    for fuel, url in sources.items():
+        p = _scrape_price(url)
+        if p is not None:
+            out[fuel] = p
+    return out
+
+
+async def sync_fuel_prices(city: str = "Ahmedabad") -> dict:
+    loop = asyncio.get_running_loop()
+    scraped = await loop.run_in_executor(None, _sync_fuel_prices_sync, city)
+    now = iso(now_utc())
+    if not scraped:
+        await db.settings.update_one(
+            {"key": "fuel_prices"},
+            {"$set": {"last_sync_at": now, "last_sync_status": "no data — sources unreachable"}},
+            upsert=False,
+        )
+        return {"ok": False, "prices": {}, "last_sync_at": now, "last_sync_status": "no data"}
+    doc = await db.settings.find_one({"key": "fuel_prices"})
+    current = (doc or {}).get("value") or DEFAULT_FUEL_PRICES.copy()
+    merged = {**current, **scraped}
+    await db.settings.update_one(
+        {"key": "fuel_prices"},
+        {"$set": {
+            "key": "fuel_prices",
+            "value": merged,
+            "city": city,
+            "last_sync_at": now,
+            "last_sync_status": f"synced {len(scraped)} of 3",
+            "sync_source": "goodreturns.in",
+        }},
+        upsert=True,
+    )
+    return {"ok": True, "prices": merged, "synced": list(scraped.keys()), "last_sync_at": now}
+
+
 @api.get("/settings/fuel-prices")
 async def get_fuel_prices(user: dict = Depends(get_current_user)):
     doc = await db.settings.find_one({"key": "fuel_prices"}, {"_id": 0})
     prices = (doc or {}).get("value") or DEFAULT_FUEL_PRICES
-    return {"city": (doc or {}).get("city", "Ahmedabad"), "prices": prices, "updated_at": (doc or {}).get("updated_at")}
+    return {
+        "city": (doc or {}).get("city", "Ahmedabad"),
+        "prices": prices,
+        "updated_at": (doc or {}).get("updated_at"),
+        "last_sync_at": (doc or {}).get("last_sync_at"),
+        "last_sync_status": (doc or {}).get("last_sync_status"),
+        "sync_source": (doc or {}).get("sync_source"),
+    }
 
 
 class FuelPricesIn(BaseModel):
@@ -499,10 +566,13 @@ class FuelPricesIn(BaseModel):
 
 @api.put("/settings/fuel-prices")
 async def set_fuel_prices(data: FuelPricesIn, admin: dict = Depends(require_admin)):
+    allowed = {"Petrol", "Diesel", "CNG", "EV"}
     clean = {}
     for k, v in (data.prices or {}).items():
+        if k not in allowed:
+            continue
         try:
-            clean[str(k)] = float(v)
+            clean[k] = float(v)
         except (TypeError, ValueError):
             continue
     await db.settings.update_one(
@@ -511,6 +581,13 @@ async def set_fuel_prices(data: FuelPricesIn, admin: dict = Depends(require_admi
         upsert=True,
     )
     return {"ok": True, "prices": clean}
+
+
+@api.post("/settings/fuel-prices/sync")
+async def sync_fuel_prices_now(admin: dict = Depends(require_admin)):
+    doc = await db.settings.find_one({"key": "fuel_prices"})
+    city = (doc or {}).get("city", "Ahmedabad")
+    return await sync_fuel_prices(city)
 
 
 # ---------- Refuels ----------
@@ -929,9 +1006,22 @@ async def report_summary(
 
 
 @api.get("/reports/economy/{vehicle_id}")
-async def economy_trend(vehicle_id: str, user: dict = Depends(get_current_user)):
+async def economy_trend(
+    vehicle_id: str,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
+    q: dict = {"vehicle_id": vehicle_id}
+    if date_from or date_to:
+        r: dict = {}
+        if date_from:
+            r["$gte"] = date_from
+        if date_to:
+            r["$lte"] = (date_to + "T23:59:59Z") if len(date_to) == 10 else date_to
+        q["refuelled_at"] = r
     refuels = (
-        await db.refuels.find({"vehicle_id": vehicle_id}, {"_id": 0})
+        await db.refuels.find(q, {"_id": 0})
         .sort("refuelled_at", 1)
         .to_list(5000)
     )
@@ -956,7 +1046,119 @@ async def economy_trend(vehicle_id: str, user: dict = Depends(get_current_user))
             "amount": r.get("amount"),
         })
         prev = r
-    return {"vehicle_id": vehicle_id, "trend": trend}
+
+    # Rolling period averages relative to now
+    now = now_utc()
+
+    async def _avg_over_days(days: int):
+        since = iso(now - timedelta(days=days))
+        docs = (
+            await db.refuels.find(
+                {"vehicle_id": vehicle_id, "refuelled_at": {"$gte": since}},
+                {"_id": 0},
+            )
+            .sort("refuelled_at", 1)
+            .to_list(5000)
+        )
+        if len(docs) < 2:
+            return None
+        first_od = docs[0]["odometer"]
+        last_od = docs[-1]["odometer"]
+        km = max(0, last_od - first_od)
+        litres = sum((d.get("litres", 0) or 0) for d in docs[1:])
+        amount = sum((d.get("amount", 0) or 0) for d in docs[1:])
+        mileage = round(km / litres, 2) if litres > 0 else None
+        cpk = round(amount / km, 2) if km > 0 else None
+        return {"km": round(km, 2), "litres": round(litres, 2), "amount": round(amount, 2), "mileage": mileage, "cost_per_km": cpk, "count": len(docs)}
+
+    averages = {
+        "week": await _avg_over_days(7),
+        "month": await _avg_over_days(30),
+        "year": await _avg_over_days(365),
+    }
+    return {"vehicle_id": vehicle_id, "trend": trend, "averages": averages}
+
+
+@api.get("/reports/weekly-recap")
+async def weekly_recap(user: dict = Depends(get_current_user)):
+    now = now_utc()
+    # Last completed week: Monday-Sunday preceding the current week; simple approach = last 7 days
+    since = now - timedelta(days=7)
+    docs = await db.refuels.find(
+        {"refuelled_at": {"$gte": iso(since)}}, {"_id": 0}
+    ).sort("refuelled_at", 1).to_list(10000)
+    if not docs:
+        return {
+            "empty": True,
+            "period_start": iso(since),
+            "period_end": iso(now),
+            "total_amount": 0,
+            "total_litres": 0,
+            "refuel_count": 0,
+        }
+    total_amount = sum(d.get("amount", 0) or 0 for d in docs)
+    total_litres = sum(d.get("litres", 0) or 0 for d in docs)
+    # per-vehicle km + mileage in window
+    by_vehicle: dict = {}
+    for d in docs:
+        by_vehicle.setdefault(d["vehicle_id"], []).append(d)
+    per_v = []
+    for vid, rs in by_vehicle.items():
+        veh = await db.vehicles.find_one({"id": vid})
+        rs.sort(key=lambda x: x["refuelled_at"])
+        # Need at least 2 in the window to derive km; otherwise attempt using the prior refuel just before the window
+        if len(rs) < 2:
+            prior = await db.refuels.find_one(
+                {"vehicle_id": vid, "refuelled_at": {"$lt": rs[0]["refuelled_at"]}},
+                sort=[("refuelled_at", -1)],
+            )
+            if prior:
+                rs.insert(0, prior)
+        if len(rs) < 2:
+            continue
+        km = max(0, rs[-1]["odometer"] - rs[0]["odometer"])
+        litres_used = sum((r.get("litres", 0) or 0) for r in rs[1:])
+        amount_used = sum((r.get("amount", 0) or 0) for r in rs[1:])
+        mileage = round(km / litres_used, 2) if litres_used > 0 else None
+        per_v.append({
+            "id": vid,
+            "number": veh["number"] if veh else "—",
+            "name": veh["name"] if veh else "—",
+            "km": round(km, 2),
+            "litres": round(litres_used, 2),
+            "amount": round(amount_used, 2),
+            "mileage": mileage,
+        })
+    with_m = [p for p in per_v if p["mileage"] is not None]
+    best = max(with_m, key=lambda p: p["mileage"]) if with_m else None
+    worst = min(with_m, key=lambda p: p["mileage"]) if with_m else None
+    total_km = sum(p["km"] for p in per_v)
+    # station-wise
+    stations: dict = {}
+    for d in docs:
+        st = (d.get("station") or "Unknown").strip() or "Unknown"
+        stations[st] = stations.get(st, 0) + (d.get("amount", 0) or 0)
+    top_station = max(stations.items(), key=lambda kv: kv[1]) if stations else None
+    biggest = max(docs, key=lambda d: d.get("amount", 0) or 0)
+    return {
+        "empty": False,
+        "period_start": iso(since),
+        "period_end": iso(now),
+        "refuel_count": len(docs),
+        "total_amount": round(total_amount, 2),
+        "total_litres": round(total_litres, 2),
+        "total_km": round(total_km, 2),
+        "per_vehicle": per_v,
+        "best_vehicle": best,
+        "worst_vehicle": worst,
+        "top_station": {"station": top_station[0], "amount": round(top_station[1], 2)} if top_station else None,
+        "biggest_fillup": {
+            "amount": biggest.get("amount"),
+            "litres": biggest.get("litres"),
+            "station": biggest.get("station"),
+            "refuelled_at": biggest.get("refuelled_at"),
+        },
+    }
 
 
 # ---------- Startup ----------
@@ -986,6 +1188,20 @@ async def on_start():
         init_storage()
     except Exception as e:
         logger.warning("Storage init failed at startup: %s", e)
+    # kick off daily fuel-price sync loop (best-effort)
+    async def _daily_sync_loop():
+        # First sync 60s after boot so app is ready; then every 24h
+        await asyncio.sleep(60)
+        while True:
+            try:
+                doc = await db.settings.find_one({"key": "fuel_prices"})
+                city = (doc or {}).get("city", "Ahmedabad")
+                res = await sync_fuel_prices(city)
+                logger.info("Daily fuel sync: %s", res.get("last_sync_status"))
+            except Exception as e:
+                logger.warning("Daily fuel sync failed: %s", e)
+            await asyncio.sleep(24 * 3600)
+    asyncio.create_task(_daily_sync_loop())
     # seed admin
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@fueltrack.app").lower()
     admin_pw = os.environ.get("ADMIN_PASSWORD", "admin123")

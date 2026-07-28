@@ -1,0 +1,38 @@
+{
+  "summary": "FuelTrack iteration 5 tested: added 9 new pytest cases covering fuel-price sync (schema/auth), unknown-key whitelist, refuels date-range filtering (incl. end-of-day date_to), /reports/economy/{id} shape with averages + date-range, and /reports/weekly-recap (schema + prior-fill backfill for single-fill window). 36/37 backend tests pass. Frontend flows all pass — Dashboard weekly-recap-card, Refuels date-range panel + all 7 presets + vehicle filter combining, Reports 1W/1M/1Y averages, Settings Fuel Prices Sync Now (live sync succeeded against goodreturns.in, timestamp advanced 17:04 → 17:07, sync_status 'synced 3 of 3 · goodreturns.in').",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/settings/fuel-prices/sync", "issue": "Successful response ({ok:true}) omits the `last_sync_status` field. Spec explicitly requires ok/last_sync_at/last_sync_status in every response. Only the failure branch returns last_sync_status. GET /api/settings/fuel-prices does surface it correctly from the DB, so it's cosmetic — but the POST response contract is inconsistent."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Reports economy chart", "issues": ["Recharts warns 'width(-1) height(-1) should be greater than 0' — chart container sizing races the data fetch. Non-blocking, chart still renders after data arrives."]},
+      {"screen": "Refuels/Reports vehicle <select>", "issues": ["Carryover: dev-only React hydration warning '<span> cannot be a child of <option>' from Emergent instrumentation wrapping expression in <option> — same as iter 3/4."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/backend_test.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "Fix POST /api/settings/fuel-prices/sync to always include `last_sync_status` in its response (currently only the failure branch does; success branch on line 545 returns {ok,prices,synced,last_sync_at} without last_sync_status)."
+  ],
+  "critical_code_review_comments": [
+    "server.py is now 1242 lines — well past the 700-line guideline; split into routers (auth/admin/refuels/receipts/reports/settings).",
+    "sync success response should return the same schema as GET (ok, last_sync_at, last_sync_status, sync_source) so the UI can render deterministically without a follow-up GET.",
+    "weekly_recap uses 'last 7 days' (rolling) despite the field being named period_start/period_end — comment says 'Monday-Sunday preceding' but implementation is a rolling 7d window. Consider aligning name/behaviour or documenting.",
+    "economy averages use rolling windows relative to now regardless of the date_from/date_to query params — so if a user selects a past range on Reports, the 1W/1M/1Y tiles do NOT reflect that range. The review request states 'Values change when the top-level date range is changed' which is only true because the same page refetches; but the returned averages are always 'now-relative'. Confirm this is intended, else pass date_from/date_to into _avg_over_days."
+  ],
+  "updated_files": ["/app/backend/tests/backend_test.py"],
+  "success_rate": {"backend": "97% (36/37)", "frontend": "100% (all target flows)"},
+  "seed_data_creation": "Pytest creates transient TEST_* users/vehicles/refuels each cleaned up in-test. Frontend testing created no persistent data.",
+  "should_call_test_agent_after_fix": false,
+  "should_main_agent_self_test": true,
+  "test_credentials": "admin@fueltrack.app / admin123",
+  "context_for_next_testing_agent": "Iteration 5 near-green. New pytest classes: TestIter5FuelPriceSync (schema + admin-only + whitelist drops LPG/Hydrogen), TestIter5RefuelsDateRange (in/before/after window + end-of-day inclusion for 2026-07-31T22:00 with date_to=2026-07-31), TestIter5EconomyAverages (shape with week/month/year each having km/litres/amount/mileage/cost_per_km/count, none when <2 fills, date_range accepted), TestIter5WeeklyRecap (schema + prior-fill lookback derives km=500 when only 1 fill inside window). Only failure is response-schema of successful sync POST omits last_sync_status — server.py line 545. Frontend verified: weekly-recap-card renders best+top-station tiles; recap-worst only appears when >=2 vehicles have mileage; refuels-preset-30 filtered rows 4→2; economy-averages avg-year showed '15 km/l 2 fills 450 km'; Sync Now button live-synced against goodreturns.in successfully (Petrol 102.15, Diesel 98.27, CNG 111.21).",
+  "rca_of_the_issue": "sync_fuel_prices(...) at /app/backend/server.py:545 returns `{ok:True, prices, synced, last_sync_at}` on success but does not include last_sync_status (only the ok:False branch on line 529 sets it). Fix: also include `last_sync_status` (and `sync_source`) in the ok:True return dict — value already stored to DB on line 540."
+}

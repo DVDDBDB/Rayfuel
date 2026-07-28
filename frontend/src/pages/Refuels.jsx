@@ -6,6 +6,7 @@ import { Link } from "react-router-dom";
 import RefuelEditModal from "@/components/RefuelEditModal";
 import ReceiptViewer, { ReceiptEmpty } from "@/components/ReceiptViewer";
 import { useAuth } from "@/context/AuthContext";
+import DateRangePicker, { useDateRange } from "@/components/DateRangePicker";
 
 export default function Refuels() {
   const { user } = useAuth();
@@ -15,11 +16,13 @@ export default function Refuels() {
   const [vehicleId, setVehicleId] = useState("");
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState(null);
+  const range = useDateRange("all");
 
   const load = async (vid = vehicleId) => {
     setLoading(true);
     try {
-      const params = vid ? { vehicle_id: vid, limit: 500 } : { limit: 500 };
+      const params = { limit: 500, ...range.params };
+      if (vid) params.vehicle_id = vid;
       const [r, v] = await Promise.all([api.get("/refuels", { params }), api.get("/vehicles")]);
       setRefuels(r.data);
       setVehicles(v.data);
@@ -27,7 +30,7 @@ export default function Refuels() {
       setLoading(false);
     }
   };
-  useEffect(() => { load(); /* eslint-disable-next-line */ }, [vehicleId]);
+  useEffect(() => { load(); /* eslint-disable-next-line */ }, [vehicleId, range.preset, range.from, range.to]);
 
   const remove = async (r) => {
     if (!window.confirm("Delete this refuel entry?")) return;
@@ -61,10 +64,22 @@ export default function Refuels() {
         >
           <option value="">All vehicles</option>
           {vehicles.map((v) => (
-            <option key={v.id} value={v.id}>{v.number} · {v.name}</option>
+            <option key={v.id} value={v.id}>{`${v.number} · ${v.name}`}</option>
           ))}
         </select>
+        <span className="ml-auto text-[#737373] text-xs font-mono" data-testid="refuels-count">{refuels.length} entries</span>
       </div>
+
+      <DateRangePicker
+        preset={range.preset}
+        setPreset={range.setPreset}
+        from={range.from}
+        setFrom={range.setFrom}
+        to={range.to}
+        setTo={range.setTo}
+        onRefresh={() => load()}
+        testidPrefix="refuels-"
+      />
 
       <div className="ft-card p-0 overflow-auto">
         {loading ? (

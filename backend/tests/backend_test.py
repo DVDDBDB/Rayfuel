@@ -525,3 +525,181 @@ class TestRegression:
                              json={"number": "X-X", "name": "x"}).status_code == 403
         # cleanup
         requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+
+
+# ---------- Iteration 5: sync, whitelist, date-range, economy averages, weekly recap ----------
+class TestIter5FuelPriceSync:
+    def test_sync_admin_response_schema(self, admin_token):
+        r = requests.post(f"{API}/settings/fuel-prices/sync", headers=_hdr(admin_token))
+        assert r.status_code == 200, r.text
+        d = r.json()
+        # schema requirement — ok/last_sync_at/last_sync_status must be present, ok either True/False
+        assert "ok" in d
+        assert isinstance(d["ok"], bool)
+        assert "last_sync_at" in d
+        assert "last_sync_status" in d
+
+    def test_sync_regular_user_forbidden(self, user_token):
+        r = requests.post(f"{API}/settings/fuel-prices/sync", headers=_hdr(user_token))
+        assert r.status_code == 403
+
+    def test_get_fuel_prices_includes_sync_fields(self, admin_token):
+        # Trigger a sync so fields are populated
+        requests.post(f"{API}/settings/fuel-prices/sync", headers=_hdr(admin_token))
+        r = requests.get(f"{API}/settings/fuel-prices", headers=_hdr(admin_token))
+        assert r.status_code == 200
+        d = r.json()
+        for k in ("last_sync_at", "last_sync_status", "sync_source"):
+            assert k in d, f"missing key {k} in GET fuel-prices response"
+
+    def test_put_fuel_prices_drops_unknown_keys(self, admin_token):
+        cur = requests.get(f"{API}/settings/fuel-prices", headers=_hdr(admin_token)).json()
+        orig_prices, orig_city = cur["prices"], cur["city"]
+        try:
+            payload = {"prices": {"Petrol": 102.5, "Diesel": 92.0, "CNG": 79.0, "EV": 0.0, "LPG": 55.5, "Hydrogen": 999}, "city": "Ahmedabad"}
+            r = requests.put(f"{API}/settings/fuel-prices", headers=_hdr(admin_token), json=payload)
+            assert r.status_code == 200
+            d = r.json()
+            assert "LPG" not in d["prices"]
+            assert "Hydrogen" not in d["prices"]
+            # Verify persistence: GET must also lack them
+            g = requests.get(f"{API}/settings/fuel-prices", headers=_hdr(admin_token)).json()
+            assert "LPG" not in g["prices"]
+            assert "Hydrogen" not in g["prices"]
+            assert set(g["prices"].keys()).issubset({"Petrol", "Diesel", "CNG", "EV"})
+        finally:
+            requests.put(f"{API}/settings/fuel-prices", headers=_hdr(admin_token),
+                         json={"prices": orig_prices, "city": orig_city})
+
+
+class TestIter5RefuelsDateRange:
+    def test_refuels_date_range_filters(self, admin_token, user_token):
+        # Create vehicle + refuels across months
+        vid = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
+                            json={"number": f"DR-{uuid.uuid4().hex[:6].upper()}", "name": "DR",
+                                  "fuel_type": "Petrol", "initial_odometer": 0}).json()["id"]
+        # inside window (July 2026)
+        r_in = requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
+            "vehicle_id": vid, "odometer": 100, "litres": 5, "rate": 100, "amount": 500,
+            "refuelled_at": "2026-07-15T10:00:00+00:00"}).json()
+        # before window
+        r_before = requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
+            "vehicle_id": vid, "odometer": 200, "litres": 5, "rate": 100, "amount": 500,
+            "refuelled_at": "2026-06-15T10:00:00+00:00"}).json()
+        # after window
+        r_after = requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
+            "vehicle_id": vid, "odometer": 300, "litres": 5, "rate": 100, "amount": 500,
+            "refuelled_at": "2026-08-15T10:00:00+00:00"}).json()
+
+        lst = requests.get(f"{API}/refuels", headers=_hdr(admin_token),
+                           params={"vehicle_id": vid, "date_from": "2026-07-01", "date_to": "2026-07-31"}).json()
+        ids = {r["id"] for r in lst}
+        assert r_in["id"] in ids
+        assert r_before["id"] not in ids
+        assert r_after["id"] not in ids
+
+        # date_to should be treated as end-of-day; edge case = refuel exactly on 2026-07-31T22:00
+        r_edge = requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
+            "vehicle_id": vid, "odometer": 400, "litres": 5, "rate": 100, "amount": 500,
+            "refuelled_at": "2026-07-31T22:00:00+00:00"}).json()
+        lst2 = requests.get(f"{API}/refuels", headers=_hdr(admin_token),
+                            params={"vehicle_id": vid, "date_from": "2026-07-01", "date_to": "2026-07-31"}).json()
+        assert r_edge["id"] in {r["id"] for r in lst2}, "end-of-day inclusion failed for date_to"
+
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+
+class TestIter5EconomyAverages:
+    def test_economy_endpoint_shape(self, admin_token, user_token):
+        vid = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
+                            json={"number": f"EC-{uuid.uuid4().hex[:6].upper()}", "name": "EC",
+                                  "fuel_type": "Petrol", "initial_odometer": 0}).json()["id"]
+        # Create two recent refuels within last week
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        d1 = (now - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        d2 = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
+            "vehicle_id": vid, "odometer": 100, "litres": 10, "rate": 100, "amount": 1000,
+            "refuelled_at": d1}).json()
+        requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
+            "vehicle_id": vid, "odometer": 300, "litres": 20, "rate": 100, "amount": 2000,
+            "refuelled_at": d2}).json()
+
+        r = requests.get(f"{API}/reports/economy/{vid}", headers=_hdr(admin_token))
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert "trend" in d
+        assert "averages" in d
+        assert set(d["averages"].keys()) == {"week", "month", "year"}
+        # With 2 refuels in the last 5 days, week/month/year should each be populated
+        for k in ("week", "month", "year"):
+            a = d["averages"][k]
+            assert a is not None, f"{k} averages should not be None with 2 refuels"
+            for field in ("km", "litres", "amount", "mileage", "cost_per_km", "count"):
+                assert field in a, f"{k}.{field} missing"
+            assert a["count"] >= 2
+
+        # date range param accepted
+        r2 = requests.get(f"{API}/reports/economy/{vid}", headers=_hdr(admin_token),
+                          params={"date_from": "2099-01-01", "date_to": "2099-12-31"})
+        assert r2.status_code == 200
+        assert r2.json()["trend"] == []  # future window => empty trend
+
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+    def test_economy_averages_none_when_lt_2_fills(self, admin_token, user_token):
+        vid = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
+                            json={"number": f"EC2-{uuid.uuid4().hex[:6].upper()}", "name": "EC2",
+                                  "fuel_type": "Petrol", "initial_odometer": 0}).json()["id"]
+        r = requests.get(f"{API}/reports/economy/{vid}", headers=_hdr(admin_token))
+        d = r.json()
+        # No refuels => all averages null
+        assert d["averages"]["week"] is None
+        assert d["averages"]["month"] is None
+        assert d["averages"]["year"] is None
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+
+class TestIter5WeeklyRecap:
+    def test_recap_shape(self, admin_token):
+        r = requests.get(f"{API}/reports/weekly-recap", headers=_hdr(admin_token))
+        assert r.status_code == 200, r.text
+        d = r.json()
+        # Required keys must always be present
+        for k in ("empty", "period_start", "period_end", "refuel_count", "total_amount", "total_litres"):
+            assert k in d, f"missing {k}"
+        if d["empty"] is False:
+            for k in ("total_km", "per_vehicle", "best_vehicle", "worst_vehicle", "top_station", "biggest_fillup"):
+                assert k in d, f"missing {k} in non-empty recap"
+            assert isinstance(d["per_vehicle"], list)
+
+    def test_recap_uses_prior_refuel_for_single_fill_window(self, admin_token, user_token):
+        """When a vehicle has only 1 refuel in the last 7 days, weekly-recap should
+        look back to the prior refuel for km derivation."""
+        from datetime import datetime, timedelta, timezone
+        vid = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
+                            json={"number": f"WR-{uuid.uuid4().hex[:6].upper()}", "name": "WR",
+                                  "fuel_type": "Petrol", "initial_odometer": 0}).json()["id"]
+        now = datetime.now(timezone.utc)
+        older = (now - timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%S+00:00")  # outside window
+        recent = (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S+00:00")   # inside window
+        requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
+            "vehicle_id": vid, "odometer": 1000, "litres": 10, "rate": 100, "amount": 1000,
+            "refuelled_at": older}).json()
+        requests.post(f"{API}/refuels", headers=_hdr(user_token), json={
+            "vehicle_id": vid, "odometer": 1500, "litres": 25, "rate": 100, "amount": 2500,
+            "refuelled_at": recent}).json()
+
+        r = requests.get(f"{API}/reports/weekly-recap", headers=_hdr(admin_token))
+        assert r.status_code == 200
+        d = r.json()
+        assert d["empty"] is False
+        pv = next((p for p in d["per_vehicle"] if p["id"] == vid), None)
+        assert pv is not None, "vehicle with single fill (backfilled with prior) missing from per_vehicle"
+        # km should be 500 (1500-1000) via prior lookback
+        assert pv["km"] == 500, f"expected km=500 via prior lookback, got {pv['km']}"
+        # litres_used should exclude the prior (only the recent 25 counted)
+        assert pv["litres"] == 25
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
