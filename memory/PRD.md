@@ -43,6 +43,15 @@ See `/app/memory/test_credentials.md`.
 - P2: Fuel price alerts (spike notifications)
 - P3: PWA + offline receipt capture with sync
 
+## Iteration 4 (28 Jul 2026) — Camera-first refuel, prevailing rates, dual-fuel
+- ✅ Camera-first New Refuel: **Take Photo** (capture="environment") and **Choose from Photos** buttons
+- ✅ Streamlined manual form: only Vehicle, Odometer, Date/Time, Total Amount are required; rate & litres are collapsed and auto
+- ✅ Prevailing fuel prices per city (Ahmedabad defaults seeded) — auto-fills rate on New Refuel
+- ✅ Admin **Fuel Prices** tab under Settings — edit Petrol/Diesel/CNG/EV rates
+- ✅ Fuel type auto-locked from vehicle registration; dual-fuel `CNG+Petrol` vehicles get a per-refuel picker (Petrol or CNG)
+- ✅ Live-computed litres from `amount ÷ rate`; user can still override by expanding the RATE & LITRES panel
+- ✅ 100% test pass — 28/28 backend pytest + all frontend flows
+
 ## Iteration 3 (28 Jul 2026) — Admin, Auth, Reports, Vault
 - ✅ Signup approval flow — new registrations land as `status=pending`, admin approves in Settings → Users
 - ✅ Admin adds users directly (Settings → Users → Add User)
