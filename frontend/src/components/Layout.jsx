@@ -1,6 +1,7 @@
 import { NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import { Gauge, LogOut, Fuel, LayoutDashboard, ClipboardList, BarChart3, Car, Plus } from "lucide-react";
+import OfflineIndicator from "@/components/OfflineIndicator";
 
 const linkBase =
   "px-3 py-2 text-sm font-semibold tracking-tight transition-colors duration-200 flex items-center gap-2";
@@ -47,6 +48,7 @@ export default function Layout({ children }) {
             )}
           </nav>
           <div className="flex items-center gap-3">
+            <OfflineIndicator />
             <NavLink
               to="/new"
               className="hidden sm:inline-flex items-center gap-2 bg-[#FF5A1F] text-black px-4 py-2 text-sm font-bold hover:bg-[#E04F1A] transition-colors duration-200"

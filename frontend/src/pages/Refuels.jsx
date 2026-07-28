@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api, formatApiError } from "@/lib/api";
 import { Trash2, Filter } from "lucide-react";
 import { toast } from "sonner";
+import { Link } from "react-router-dom";
 
 export default function Refuels() {
   const [refuels, setRefuels] = useState([]);
@@ -79,7 +80,13 @@ export default function Refuels() {
                 return (
                   <tr key={r.id} className="border-b border-[#262626] hover:bg-[#1A1A1A] transition-colors duration-150" data-testid={`refuel-row-${r.id}`}>
                     <td className="py-3 px-3 text-[#A3A3A3]">{(r.refuelled_at || "").slice(0, 16).replace("T", " ")}</td>
-                    <td className="py-3 px-3">{v ? v.number : "—"}</td>
+                    <td className="py-3 px-3">
+                      {v ? (
+                        <Link to={`/vehicles/${v.id}`} className="text-[#FF5A1F] hover:underline" data-testid={`refuel-vehicle-link-${r.id}`}>
+                          {v.number}
+                        </Link>
+                      ) : "—"}
+                    </td>
                     <td className="py-3 px-3 text-right">{r.odometer?.toLocaleString?.()}</td>
                     <td className="py-3 px-3 text-right">{r.litres?.toFixed(2)}</td>
                     <td className="py-3 px-3 text-right">₹{r.rate?.toFixed(2)}</td>

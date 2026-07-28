@@ -1,0 +1,39 @@
+{
+  "summary": "Frontend-only testing of VehicleDetail page (/vehicles/:id) and Offline mode for FuelTrack iteration 2. 7 of 8 requested flows pass; 1 critical bug in Reports.jsx blocks Test 4 (per-vehicle row click navigation) and crashes the entire Reports page.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [
+      {
+        "component": "Reports.jsx",
+        "issue": "Missing import: `useNavigate` is used on line 15 (`const navigate = useNavigate();`) but is NOT imported from 'react-router-dom'. This throws `ReferenceError: useNavigate is not defined` at runtime and the entire Reports page crashes (rendered by ErrorBoundary/blank; report-vehicle-row-* rows never render, so 0 rows are found by tests). Fix: add `useNavigate` to the react-router-dom import.",
+        "selector": "report-vehicle-row-{id}",
+        "priority": "CRITICAL"
+      }
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {
+        "screen": "Dashboard",
+        "issues": ["Recharts warns: 'The width(-1) and height(-1) of chart should be greater than 0' – likely a small responsive container sizing issue in the SpendTrend chart on initial paint. Non-blocking but should be cleaned up."]
+      }
+    ]
+  },
+  "test_report_links": [],
+  "action_items": [
+    "CRITICAL: In /app/frontend/src/pages/Reports.jsx line 1, change `import { useEffect, useState } from 'react';` and add `import { useNavigate } from 'react-router-dom';` (or extend the existing react-router-dom import if present). Reports page currently crashes for every user."
+  ],
+  "critical_code_review_comments": [
+    "Reports.jsx uses useNavigate without importing it – would have been caught by a lint/type-check run. Recommend enabling ESLint react/react-in-jsx-scope + no-undef in CI.",
+    "VehicleDetail export CSV correctly disables the button when refuels.length===0. Trend chart correctly falls back to placeholder when < 1 valid point.",
+    "OfflineIndicator.doFlush() calls toast.success when synced>0 – but during my test the flush completed within ~300ms so the sync-pending-badge never rendered long enough to be observed by Playwright. This is acceptable UX but consider a minimum 500ms visible state so the user actually sees the sync happening.",
+    "flushQueue() drops 4xx entries silently – good, prevents infinite loops – but there's no user-facing notification when this happens. Consider a toast.error when a queued entry is rejected by the server so the user knows their offline entry was lost.",
+    "NewRefuel.jsx offline path posts an ISO-string timestamp captured at submit-time and then relies on the server accepting it later – behaviour is correct and confirmed."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "not tested (per request)", "frontend": "87% (7/8 flows pass)"},
+  "seed_data_creation": "Registered regular user reguser{ts}@example.com / password123 for Test 5. Also created 2 test refuels on vehicle MH12839B (odometer 999999 online, 1000001 queued-then-flushed offline) — these polluted the mileage stats (extreme km-since-last => best mileage 44272 km/l). Recommend cleaning these before re-running tests.",
+  "should_call_test_agent_after_fix": true,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Only outstanding failure is the missing useNavigate import in Reports.jsx. Once fixed, re-run just the Reports row-click flow: goto /reports as admin, count `[data-testid^=\"report-vehicle-row-\"]` (should be > 0), click first, assert URL matches /vehicles/{id}. All other flows (VehicleDetail load, 5 stat cards, timeline table, CSV download event, dashboard→detail link, regular-user access to /vehicles/:id, offline banner + header offline-badge + button label swap + localStorage['ft_pending_refuels'] enqueue + auto-flush on reconnect + refuel persisted in GET /api/refuels, online regression) all PASS. Admin still works via admin@fueltrack.app/admin123; a regular user account was created (reguser<ts>@example.com/password123). Existing vehicle IDs include f2a799ab-8557-4a91-8373-399bfbc860da (MH12839B).",
+  "rca_of_the_issue": "Reports.jsx imports only `{ useEffect, useState }` from React on line 1 and lucide/api etc. on subsequent lines, but never imports `useNavigate` from 'react-router-dom'. Line 15 (`const navigate = useNavigate();`) therefore throws a ReferenceError as soon as the component mounts, causing React to unmount the subtree — the entire per-vehicle table (which contains report-vehicle-row-* rows) never renders, hence 0 rows found and the row-click navigation cannot be exercised."
+}

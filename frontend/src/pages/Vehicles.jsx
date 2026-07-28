@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { api, formatApiError } from "@/lib/api";
-import { Plus, Trash2, Car, Loader2, X } from "lucide-react";
+import { Plus, Trash2, Car, Loader2, X, ArrowUpRight } from "lucide-react";
 import { toast } from "sonner";
+import { Link } from "react-router-dom";
 
 const FUEL_TYPES = ["Petrol", "Diesel", "CNG", "EV"];
 
@@ -157,13 +158,22 @@ export default function Vehicles() {
                   </td>
                   <td className="py-4 px-4 text-right text-[#A3A3A3]">{v.initial_odometer?.toLocaleString?.() ?? v.initial_odometer} km</td>
                   <td className="py-4 px-4 text-right">
-                    <button
-                      onClick={() => remove(v)}
-                      className="text-[#EF4444] hover:text-white hover:bg-[#EF4444] px-3 py-1.5 transition-colors duration-200 inline-flex items-center gap-2"
-                      data-testid={`vehicle-delete-${v.id}`}
-                    >
-                      <Trash2 size={14} /> Delete
-                    </button>
+                    <div className="inline-flex items-center gap-1">
+                      <Link
+                        to={`/vehicles/${v.id}`}
+                        className="text-[#FF5A1F] hover:text-white hover:bg-[#FF5A1F] px-3 py-1.5 transition-colors duration-200 inline-flex items-center gap-2 border border-[#FF5A1F]/40"
+                        data-testid={`vehicle-view-${v.id}`}
+                      >
+                        <ArrowUpRight size={14} /> View
+                      </Link>
+                      <button
+                        onClick={() => remove(v)}
+                        className="text-[#EF4444] hover:text-white hover:bg-[#EF4444] px-3 py-1.5 transition-colors duration-200 inline-flex items-center gap-2"
+                        data-testid={`vehicle-delete-${v.id}`}
+                      >
+                        <Trash2 size={14} /> Delete
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}

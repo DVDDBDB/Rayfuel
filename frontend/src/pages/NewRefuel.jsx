@@ -1,10 +1,13 @@
 import { useEffect, useState, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, formatApiError } from "@/lib/api";
-import { Upload, ScanLine, Loader2, Sparkles, CheckCircle2 } from "lucide-react";
+import { Upload, ScanLine, Loader2, Sparkles, CheckCircle2, CloudOff } from "lucide-react";
 import { toast } from "sonner";
+import { enqueueRefuel } from "@/lib/offlineQueue";
 
 const RECEIPT_BANNER = "https://images.unsplash.com/photo-1695561324569-5e47c76dc0a3?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzNDR8MHwxfHNlYXJjaHwxfHxnYXMlMjBzdGF0aW9uJTIwbmVvbiUyMG5pZ2h0fGVufDB8fHx8MTc4NTIyNzI3M3ww&ixlib=rb-4.1.0&q=85";
+
+const FUEL_TYPES = ["Petrol", "Diesel", "CNG", "EV"];
 
 export default function NewRefuel() {
   const nav = useNavigate();
@@ -14,6 +17,7 @@ export default function NewRefuel() {
   const [scanning, setScanning] = useState(false);
   const [saving, setSaving] = useState(false);
   const [autoFilled, setAutoFilled] = useState({});
+  const [online, setOnline] = useState(navigator.onLine);
   const fileRef = useRef(null);
   const [form, setForm] = useState({
     vehicle_id: "",
@@ -37,6 +41,14 @@ export default function NewRefuel() {
         toast.error(formatApiError(e));
       }
     })();
+    const onOn = () => setOnline(true);
+    const onOff = () => setOnline(false);
+    window.addEventListener("online", onOn);
+    window.addEventListener("offline", onOff);
+    return () => {
+      window.removeEventListener("online", onOn);
+      window.removeEventListener("offline", onOff);
+    };
   }, []);
 
   const onPickFile = (f) => {
@@ -48,6 +60,10 @@ export default function NewRefuel() {
   const runOcr = async () => {
     if (!file) {
       toast.error("Upload a receipt image first");
+      return;
+    }
+    if (!navigator.onLine) {
+      toast.error("Scanning needs internet — fill fields manually and we'll save the entry offline.");
       return;
     }
     setScanning(true);
@@ -67,7 +83,6 @@ export default function NewRefuel() {
         patch.refuelled_at = dt;
         filled.refuelled_at = true;
       }
-      // if only 2 of 3 (amount, rate, litres) are known, derive the third
       const a = parseFloat(patch.amount || form.amount);
       const r = parseFloat(patch.rate || form.rate);
       const l = parseFloat(patch.litres || form.litres);
@@ -91,27 +106,43 @@ export default function NewRefuel() {
     }
   };
 
+  const buildPayload = () => ({
+    vehicle_id: form.vehicle_id,
+    odometer: Number(form.odometer),
+    litres: Number(form.litres),
+    rate: Number(form.rate),
+    amount: Number(form.amount),
+    station: form.station || null,
+    fuel_type: form.fuel_type || null,
+    refuelled_at: form.refuelled_at ? new Date(form.refuelled_at).toISOString() : null,
+    notes: form.notes || null,
+  });
+
   const submit = async (e) => {
     e.preventDefault();
     if (!form.vehicle_id) return toast.error("Select a vehicle");
     setSaving(true);
+    const payload = buildPayload();
+    if (!navigator.onLine) {
+      enqueueRefuel(payload);
+      toast.success("You're offline — refuel queued. It will sync automatically.");
+      setSaving(false);
+      nav("/refuels");
+      return;
+    }
     try {
-      const payload = {
-        vehicle_id: form.vehicle_id,
-        odometer: Number(form.odometer),
-        litres: Number(form.litres),
-        rate: Number(form.rate),
-        amount: Number(form.amount),
-        station: form.station || null,
-        fuel_type: form.fuel_type || null,
-        refuelled_at: form.refuelled_at ? new Date(form.refuelled_at).toISOString() : null,
-        notes: form.notes || null,
-      };
       await api.post("/refuels", payload);
       toast.success("Refuel logged");
       nav("/refuels");
     } catch (e2) {
-      toast.error(formatApiError(e2));
+      const isNetErr = !e2?.response;
+      if (isNetErr) {
+        enqueueRefuel(payload);
+        toast.success("Network hiccup — refuel queued for sync.");
+        nav("/refuels");
+      } else {
+        toast.error(formatApiError(e2));
+      }
     } finally {
       setSaving(false);
     }
@@ -125,7 +156,9 @@ export default function NewRefuel() {
         <div className="relative p-8 sm:p-12">
           <p className="ft-overline text-[#FF5A1F] mb-2">SCAN · VERIFY · SAVE</p>
           <h1 className="font-display text-4xl sm:text-5xl font-black tracking-tighter leading-none">New Refuel</h1>
-          <p className="mt-3 text-[#A3A3A3] max-w-xl">Upload a photo of your pump receipt — Gemini reads amount, rate & litres. Add your odometer & vehicle, we compute the rest.</p>
+          <p className="mt-3 text-[#A3A3A3] max-w-xl">
+            Upload a photo of your pump receipt — Gemini reads amount, rate & litres. Add your odometer & vehicle, we compute the rest.
+          </p>
         </div>
       </div>
 
@@ -133,6 +166,12 @@ export default function NewRefuel() {
         {/* Left: upload + preview */}
         <div className="ft-card p-6">
           <p className="ft-overline mb-4">1 · RECEIPT SCAN <span className="text-[#FF5A1F]">(OPTIONAL)</span></p>
+          {!online && (
+            <div className="mb-4 border border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B] text-sm p-3 flex items-center gap-2" data-testid="offline-banner">
+              <CloudOff size={16} />
+              You're offline. Scanning is disabled — fill fields manually. The refuel will queue and sync automatically once you're back online.
+            </div>
+          )}
           {!previewUrl ? (
             <label
               className="border-2 border-dashed border-[#404040] bg-[#0A0A0A] hover:border-[#FF5A1F] transition-colors duration-200 p-10 flex flex-col items-center justify-center cursor-pointer text-center"
@@ -158,7 +197,7 @@ export default function NewRefuel() {
               <div className="flex gap-3 flex-wrap">
                 <button
                   onClick={runOcr}
-                  disabled={scanning}
+                  disabled={scanning || !online}
                   className="bg-[#FF5A1F] text-black px-5 py-3 font-bold inline-flex items-center gap-2 hover:bg-[#E04F1A] transition-colors duration-200 disabled:opacity-60"
                   data-testid="scan-receipt-button"
                 >
@@ -228,7 +267,7 @@ export default function NewRefuel() {
                 data-testid="refuel-fueltype-select"
               >
                 <option value="">—</option>
-                {["Petrol", "Diesel", "CNG", "EV"].map((f) => (<option key={f}>{f}</option>))}
+                {FUEL_TYPES.map((f) => (<option key={f}>{f}</option>))}
               </select>
             </div>
           </div>
@@ -250,7 +289,8 @@ export default function NewRefuel() {
             className="w-full bg-[#FF5A1F] text-black px-6 py-3 font-bold inline-flex items-center justify-center gap-2 hover:bg-[#E04F1A] transition-colors duration-200 disabled:opacity-60"
             data-testid="refuel-submit-button"
           >
-            {saving ? <Loader2 size={16} className="animate-spin" /> : <CheckCircle2 size={16} />} Log refuel
+            {saving ? <Loader2 size={16} className="animate-spin" /> : <CheckCircle2 size={16} />}
+            {online ? "Log refuel" : "Queue refuel (offline)"}
           </button>
         </form>
       </div>

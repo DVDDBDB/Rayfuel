@@ -10,6 +10,7 @@ import Vehicles from "@/pages/Vehicles";
 import Refuels from "@/pages/Refuels";
 import NewRefuel from "@/pages/NewRefuel";
 import Reports from "@/pages/Reports";
+import VehicleDetail from "@/pages/VehicleDetail";
 import { Toaster } from "@/components/ui/sonner";
 
 function ProtectedShell({ children, adminOnly }) {
@@ -32,6 +33,7 @@ function App() {
           <Route path="/new" element={<ProtectedShell><NewRefuel /></ProtectedShell>} />
           <Route path="/reports" element={<ProtectedShell><Reports /></ProtectedShell>} />
           <Route path="/vehicles" element={<ProtectedShell adminOnly><Vehicles /></ProtectedShell>} />
+          <Route path="/vehicles/:id" element={<ProtectedShell><VehicleDetail /></ProtectedShell>} />
         </Routes>
       </BrowserRouter>
       <Toaster

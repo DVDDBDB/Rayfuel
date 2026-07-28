@@ -12,6 +12,7 @@ export default function Reports() {
   const [economy, setEconomy] = useState(null);
   const [selectedVehicle, setSelectedVehicle] = useState("");
   const [loading, setLoading] = useState(true);
+  const navigate = useNavigate();
 
   useEffect(() => {
     (async () => {
@@ -113,7 +114,7 @@ export default function Reports() {
           </thead>
           <tbody className="font-mono text-sm">
             {per.map((p) => (
-              <tr key={p.id} className={`border-b border-[#262626] hover:bg-[#1A1A1A] transition-colors duration-150 ${worst && p.id === worst.id ? "bg-[#EF4444]/5" : ""}`}>
+              <tr key={p.id} className={`border-b border-[#262626] hover:bg-[#1A1A1A] transition-colors duration-150 cursor-pointer ${worst && p.id === worst.id ? "bg-[#EF4444]/5" : ""}`} onClick={() => navigate(`/vehicles/${p.id}`)} data-testid={`report-vehicle-row-${p.id}`}>
                 <td className="py-4 px-4"><span className="font-bold text-white">{p.number}</span> <span className="text-[#A3A3A3] ml-2">{p.name}</span></td>
                 <td className="py-4 px-4 text-white">{INR(p.total_amount)}</td>
                 <td className="py-4 px-4 text-[#A3A3A3]">{p.total_litres.toFixed(1)} L</td>

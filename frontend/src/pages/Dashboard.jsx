@@ -129,7 +129,15 @@ export default function Dashboard() {
                   return (
                     <tr key={r.id} className="border-b border-[#262626] hover:bg-[#1A1A1A] transition-colors duration-150" data-testid={`recent-refuel-${r.id}`}>
                       <td className="py-3 px-2 text-[#A3A3A3]">{(r.refuelled_at || "").slice(0, 10)}</td>
-                      <td className="py-3 px-2">{veh ? `${veh.number} · ${veh.name}` : r.vehicle_id.slice(0, 8)}</td>
+                      <td className="py-3 px-2">
+                        {veh ? (
+                          <Link to={`/vehicles/${veh.id}`} className="text-white hover:text-[#FF5A1F] transition-colors duration-200">
+                            {veh.number} · <span className="text-[#A3A3A3]">{veh.name}</span>
+                          </Link>
+                        ) : (
+                          r.vehicle_id.slice(0, 8)
+                        )}
+                      </td>
                       <td className="py-3 px-2 text-right">{r.litres?.toFixed(2)}</td>
                       <td className="py-3 px-2 text-right">₹{r.rate?.toFixed(2)}</td>
                       <td className="py-3 px-2 text-right text-white">₹{r.amount?.toFixed(0)}</td>
@@ -160,8 +168,8 @@ function StatCard({ label, value, sub, icon, testid }) {
 }
 
 function WorstCard({ vehicle }) {
-  return (
-    <div className="ft-card p-6 border-[#EF4444]/40 hover:border-[#EF4444]" data-testid="worst-vehicle-card">
+  const inner = (
+    <>
       <div className="flex items-center justify-between">
         <span className="ft-overline text-[#EF4444]">WORST MILEAGE</span>
         <AlertTriangle size={16} className="text-[#EF4444]" />
@@ -176,13 +184,25 @@ function WorstCard({ vehicle }) {
       ) : (
         <div className="mt-4 text-[#737373] text-sm">Log at least 2 refuels per vehicle to identify.</div>
       )}
+    </>
+  );
+  if (vehicle) {
+    return (
+      <Link to={`/vehicles/${vehicle.id}`} className="ft-card p-6 border-[#EF4444]/40 hover:border-[#EF4444] block" data-testid="worst-vehicle-card">
+        {inner}
+      </Link>
+    );
+  }
+  return (
+    <div className="ft-card p-6 border-[#EF4444]/40 hover:border-[#EF4444]" data-testid="worst-vehicle-card">
+      {inner}
     </div>
   );
 }
 
 function BestCard({ vehicle }) {
-  return (
-    <div className="ft-card p-6" data-testid="best-vehicle-card">
+  const inner = (
+    <>
       <div className="flex items-center justify-between">
         <span className="ft-overline text-[#10B981]">BEST MILEAGE</span>
         <TrendingDown size={16} className="text-[#10B981] rotate-180" />
@@ -197,6 +217,18 @@ function BestCard({ vehicle }) {
       ) : (
         <div className="mt-4 text-[#737373] text-sm">No data yet.</div>
       )}
+    </>
+  );
+  if (vehicle) {
+    return (
+      <Link to={`/vehicles/${vehicle.id}`} className="ft-card p-6 block" data-testid="best-vehicle-card">
+        {inner}
+      </Link>
+    );
+  }
+  return (
+    <div className="ft-card p-6" data-testid="best-vehicle-card">
+      {inner}
     </div>
   );
 }
