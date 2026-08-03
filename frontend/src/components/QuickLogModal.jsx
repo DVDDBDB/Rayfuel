@@ -106,11 +106,3 @@ export default function QuickLogModal({ open, onClose, vehicles, onSaved, defaul
     </div>
   );
 }
-tid="quick-log-submit">
-            {saving ? <Loader2 size={16} className="animate-spin" /> : <ClipboardCheck size={16} />} Save
-          </button>
-        </div>
-      </form>
-    </div>
-  );
-}
