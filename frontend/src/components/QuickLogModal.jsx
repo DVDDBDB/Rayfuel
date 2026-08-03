@@ -88,7 +88,12 @@ export default function QuickLogModal({ open, onClose, vehicles, onSaved, defaul
         {kind === "repair" && (
           <div>
             <label className="ft-overline block mb-2">Title</label>
-            <input required value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="e.g. Battery replacement" className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F]" data-testid="quick-log-title" />
+            <input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="e.g. Battery replacement" className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F]" data-testid="quick-log-title" />
+          </div>
+        )}
+        {error && (
+          <div data-testid="quick-log-error" className="text-sm text-[#FF5A1F] font-mono">
+            {error}
           </div>
         )}
         <p className="text-xs text-[#737373]">
