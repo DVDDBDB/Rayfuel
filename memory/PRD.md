@@ -43,6 +43,15 @@ See `/app/memory/test_credentials.md`.
 - P2: Fuel price alerts (spike notifications)
 - P3: PWA + offline receipt capture with sync
 
+## Iteration 6 (03 Aug 2026) — Service requests, bill OCR, vehicle service history
+- ✅ Driver service-request lifecycle: pending → approved / rejected → completed. Admin approves/rejects with optional note; driver notified in-app.
+- ✅ **In-app notifications** — bell in header with unread badge; new-request notifies all admins; approve/reject notifies the driver.
+- ✅ **Service bills** with Gemini 3 Flash OCR — camera-first upload extracts vehicle number, date, vendor, line items and total; falls back to manual entry with editable line items.
+- ✅ Bills stored in Emergent object storage; served through the same `/api/files/{path}` proxy with owner/admin authz.
+- ✅ Vehicle Detail now shows **SERVICE & REPAIR** stat tile + service history table with items breakdown + inline receipt viewer.
+- ✅ Post-review fixes: `GET /service-bills` now scopes by user for non-admins (privacy); `approve`/`reject` accept empty POST body; notifications insert is failure-tolerant.
+- ✅ 44/44 backend pytest + 100% frontend flows.
+
 ## Iteration 5 (28 Jul 2026) — Refuel range filter, Auto Sync, Recap, Economy averages
 - ✅ Refuels page has a shared **date range picker** (7D/30D/90D/1Y/YTD/All/Custom) alongside the vehicle filter — combine to see one car's fills over any period
 - ✅ **Auto fuel-price sync** — daily background task scrapes goodreturns.in for the configured city; admin can trigger manually via **Sync Now** in Settings → Fuel Prices; live-verified against Ahmedabad rates (Petrol/Diesel/CNG)

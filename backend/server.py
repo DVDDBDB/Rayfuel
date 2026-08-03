@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, UploadFile, File
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, UploadFile, File, Body
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
@@ -903,16 +903,19 @@ class ServiceRequestUpdate(BaseModel):
 
 
 async def _push_notification(user_id: str, kind: str, title: str, body: str, link: Optional[str] = None):
-    await db.notifications.insert_one({
-        "id": str(uuid.uuid4()),
-        "user_id": user_id,
-        "kind": kind,
-        "title": title,
-        "body": body,
-        "link": link,
-        "read": False,
-        "created_at": iso(now_utc()),
-    })
+    try:
+        await db.notifications.insert_one({
+            "id": str(uuid.uuid4()),
+            "user_id": user_id,
+            "kind": kind,
+            "title": title,
+            "body": body,
+            "link": link,
+            "read": False,
+            "created_at": iso(now_utc()),
+        })
+    except Exception as e:
+        logger.warning("notification insert failed: %s", e)
 
 
 @api.post("/service-requests")
@@ -960,7 +963,11 @@ async def list_service_requests(
 
 
 @api.post("/service-requests/{rid}/approve")
-async def approve_service_request(rid: str, data: ServiceRequestUpdate, admin: dict = Depends(require_admin)):
+async def approve_service_request(
+    rid: str,
+    data: ServiceRequestUpdate = Body(default_factory=ServiceRequestUpdate),
+    admin: dict = Depends(require_admin),
+):
     doc = await db.service_requests.find_one({"id": rid})
     if not doc:
         raise HTTPException(404, "Service request not found")
@@ -981,7 +988,11 @@ async def approve_service_request(rid: str, data: ServiceRequestUpdate, admin: d
 
 
 @api.post("/service-requests/{rid}/reject")
-async def reject_service_request(rid: str, data: ServiceRequestUpdate, admin: dict = Depends(require_admin)):
+async def reject_service_request(
+    rid: str,
+    data: ServiceRequestUpdate = Body(default_factory=ServiceRequestUpdate),
+    admin: dict = Depends(require_admin),
+):
     doc = await db.service_requests.find_one({"id": rid})
     if not doc:
         raise HTTPException(404, "Service request not found")
