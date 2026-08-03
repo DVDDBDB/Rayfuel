@@ -1180,7 +1180,7 @@ async def ocr_service_bill(file: UploadFile = File(...), user: dict = Depends(ge
         api_key=llm_key,
         session_id=f"bill-ocr-{uuid.uuid4()}",
         system_message=system,
-    ).with_model("gemini", "gemini-3-pro-preview")
+    ).with_model("gemini", "gemini-3-flash-preview")
 
     img = ImageContent(image_base64=b64)
     msg = UserMessage(

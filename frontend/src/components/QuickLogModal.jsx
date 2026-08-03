@@ -2,25 +2,27 @@ import { useEffect, useState } from "react";
 import { api, formatApiError } from "@/lib/api";
 import { X, Loader2, Wrench, ClipboardCheck } from "lucide-react";
 import { toast } from "sonner";
-
 export default function QuickLogModal({ open, onClose, vehicles, onSaved, defaultKind = "routine" }) {
   const [kind, setKind] = useState(defaultKind);
   const [form, setForm] = useState({ vehicle_id: "", odometer: "", title: "" });
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
 
   useEffect(() => {
     if (!open) return;
     setKind(defaultKind);
     setForm({ vehicle_id: vehicles[0]?.id || "", odometer: "", title: "" });
+    setError("");
   }, [open, defaultKind, vehicles]);
 
   if (!open) return null;
 
   const submit = async (e) => {
     e.preventDefault();
-    if (!form.vehicle_id) return toast.error("Select a vehicle");
-    if (!form.odometer) return toast.error("Enter odometer");
-    if (kind === "repair" && !form.title.trim()) return toast.error("Repair title is required");
+    setError("");
+    if (!form.vehicle_id) { setError("Select a vehicle"); return toast.error("Select a vehicle"); }
+    if (!form.odometer) { setError("Enter odometer"); return toast.error("Enter odometer"); }
+    if (kind === "repair" && !form.title.trim()) { setError("Repair title is required"); return toast.error("Repair title is required"); }
     setSaving(true);
     try {
       await api.post("/service-logs", {
@@ -33,7 +35,9 @@ export default function QuickLogModal({ open, onClose, vehicles, onSaved, defaul
       onSaved && onSaved();
       onClose();
     } catch (e2) {
-      toast.error(formatApiError(e2));
+      const msg = formatApiError(e2);
+      setError(msg);
+      toast.error(msg);
     } finally {
       setSaving(false);
     }
@@ -95,6 +99,14 @@ export default function QuickLogModal({ open, onClose, vehicles, onSaved, defaul
         <div className="flex justify-end gap-2 pt-2 border-t border-[#262626]">
           <button type="button" onClick={onClose} className="border border-[#262626] px-6 py-3 text-[#A3A3A3] hover:text-white hover:bg-[#1A1A1A] transition-colors">Cancel</button>
           <button type="submit" disabled={saving} className="bg-[#FF5A1F] text-black px-6 py-3 font-bold inline-flex items-center gap-2 hover:bg-[#E04F1A] transition-colors disabled:opacity-60" data-testid="quick-log-submit">
+            {saving ? <Loader2 size={16} className="animate-spin" /> : <ClipboardCheck size={16} />} Save
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+tid="quick-log-submit">
             {saving ? <Loader2 size={16} className="animate-spin" /> : <ClipboardCheck size={16} />} Save
           </button>
         </div>

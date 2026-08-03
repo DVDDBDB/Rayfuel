@@ -43,6 +43,20 @@ See `/app/memory/test_credentials.md`.
 - P2: Fuel price alerts (spike notifications)
 - P3: PWA + offline receipt capture with sync
 
+## Iteration 7 (03 Aug 2026) — Quick logs, TCO, timeline, reminders
+- ✅ **Quick Routine log** — vehicle + odometer only (auto-titled "Routine service")
+- ✅ **Quick Repair log** — vehicle + odometer + title only
+- ✅ New Logs tab on Service page with vehicle + kind filters
+- ✅ **Service Reminders** on Dashboard — computed from latest fuel odometer + last routine service log against per-vehicle interval (default 10,000 km / 6 months, editable per vehicle)
+- ✅ **TCO ₹/km** stat tile (fuel + service ÷ km) on Vehicle Detail
+- ✅ **Unified Timeline** on Vehicle Detail with date range picker (sorted by odometer) — merges fuel refuels, service logs and bills into one view with per-range totals
+- ✅ **Routine cadence analysis** — avg km between routine services per vehicle
+- ✅ **Bill ↔ Request matching** — dropdown in NewBillForm lists approved/completed requests for the selected vehicle; `service_request_id` persisted on the bill
+- ✅ **Inline validation** in Quick Log for missing repair title
+- ⚠️ Attempted OCR upgrade to Gemini 3.1 Pro; the preview endpoint returned 404 so reverted to the verified `gemini-3-flash-preview` for service bills
+- ⏸ **Router refactor of server.py** — deferred (high effort, low user-visible value). Server is 1862 lines; still functionally healthy
+- ✅ 53/54 backend pytest + all target frontend flows green
+
 ## Iteration 6 (03 Aug 2026) — Service requests, bill OCR, vehicle service history
 - ✅ Driver service-request lifecycle: pending → approved / rejected → completed. Admin approves/rejects with optional note; driver notified in-app.
 - ✅ **In-app notifications** — bell in header with unread badge; new-request notifies all admins; approve/reject notifies the driver.
