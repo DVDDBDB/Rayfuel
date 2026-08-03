@@ -4,7 +4,7 @@ import { api } from "@/lib/api";
 import {
   LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, CartesianGrid,
 } from "recharts";
-import { ArrowUpRight, Fuel, TrendingDown, TrendingUp, Car, Plus, AlertTriangle, Sparkles, Award, MapPin } from "lucide-react";
+import { ArrowUpRight, Fuel, TrendingDown, TrendingUp, Car, Plus, AlertTriangle, Sparkles, Award, MapPin, Wrench } from "lucide-react";
 
 const INR = (n) => `₹${(n ?? 0).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
 
@@ -13,21 +13,24 @@ export default function Dashboard() {
   const [recent, setRecent] = useState([]);
   const [vehicles, setVehicles] = useState([]);
   const [recap, setRecap] = useState(null);
+  const [reminders, setReminders] = useState([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     (async () => {
       try {
-        const [s, r, v, w] = await Promise.all([
+        const [s, r, v, w, rm] = await Promise.all([
           api.get("/reports/summary"),
           api.get("/refuels", { params: { limit: 6 } }),
           api.get("/vehicles"),
           api.get("/reports/weekly-recap"),
+          api.get("/reports/service-reminders"),
         ]);
         setSummary(s.data);
         setRecent(r.data);
         setVehicles(v.data);
         setRecap(w.data);
+        setReminders(rm.data || []);
       } finally {
         setLoading(false);
       }
@@ -103,6 +106,11 @@ export default function Dashboard() {
 
       {/* Weekly recap */}
       {recap && !recap.empty && <WeeklyRecap recap={recap} />}
+
+      {/* Service reminders */}
+      {reminders.filter((r) => r.status !== "ok").length > 0 && (
+        <ServiceReminders reminders={reminders} />
+      )}
 
       {/* Recent Refuels */}
       <div className="ft-card p-6">
@@ -325,6 +333,50 @@ function RecapMetric({ label, value, suffix }) {
       <p className="font-mono text-2xl font-medium mt-2 text-white">
         {value} {suffix && <span className="text-[#737373] text-sm">{suffix}</span>}
       </p>
+    </div>
+  );
+}
+
+function ServiceReminders({ reminders }) {
+  const flagged = reminders.filter((r) => r.status !== "ok");
+  return (
+    <div className="ft-card p-6 border-[#F59E0B]/40" data-testid="service-reminders-card">
+      <div className="flex items-center gap-2 mb-4">
+        <Wrench size={16} className="text-[#F59E0B]" />
+        <p className="ft-overline text-[#F59E0B]">SERVICE REMINDERS</p>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        {flagged.map((r) => {
+          const overdue = r.status === "overdue";
+          return (
+            <Link
+              key={r.vehicle_id}
+              to={`/vehicles/${r.vehicle_id}`}
+              className={`border p-4 hover:bg-[#1A1A1A] transition-colors ${overdue ? "border-[#EF4444]/50 bg-[#EF4444]/5" : "border-[#F59E0B]/40 bg-[#F59E0B]/5"}`}
+              data-testid={`reminder-${r.vehicle_id}`}
+            >
+              <div className="flex items-center justify-between">
+                <p className={`ft-overline ${overdue ? "text-[#EF4444]" : "text-[#F59E0B]"}`}>
+                  {overdue ? "OVERDUE" : "DUE SOON"}
+                </p>
+                <AlertTriangle size={14} className={overdue ? "text-[#EF4444]" : "text-[#F59E0B]"} />
+              </div>
+              <p className="font-display text-xl font-bold mt-2">{r.number}</p>
+              <p className="text-[#A3A3A3] text-sm">{r.name}</p>
+              <div className="mt-3 space-y-1 text-xs font-mono">
+                <p className="text-[#A3A3A3]">
+                  Since last service: <span className="text-white">{Math.round(r.km_since_service).toLocaleString()} km</span>
+                </p>
+                <p className="text-[#A3A3A3]">
+                  {overdue ? "Passed by" : "Due in"}: <span className={overdue ? "text-[#EF4444]" : "text-[#F59E0B]"}>
+                    {overdue ? `${Math.abs(Math.round(r.km_remaining)).toLocaleString()} km` : `${Math.round(r.km_remaining).toLocaleString()} km`}
+                  </span>
+                </p>
+              </div>
+            </Link>
+          );
+        })}
+      </div>
     </div>
   );
 }

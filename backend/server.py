@@ -189,6 +189,8 @@ class VehicleIn(BaseModel):
     name: str
     fuel_type: Literal["Petrol", "Diesel", "CNG", "EV", "CNG+Petrol"] = "Petrol"
     initial_odometer: float = 0
+    service_interval_km: float = 10000
+    service_interval_months: int = 6
 
 
 class VehicleOut(VehicleIn):
@@ -1051,6 +1053,7 @@ class ServiceBillIn(BaseModel):
     vendor: Optional[str] = None
     items: Optional[List[ServiceBillItem]] = None
     service_request_id: Optional[str] = None
+    service_log_id: Optional[str] = None
 
 
 class ServiceBillPatch(BaseModel):
@@ -1061,6 +1064,7 @@ class ServiceBillPatch(BaseModel):
     vendor: Optional[str] = None
     items: Optional[List[ServiceBillItem]] = None
     service_request_id: Optional[str] = None
+    service_log_id: Optional[str] = None
 
 
 @api.post("/service-bills")
@@ -1176,7 +1180,7 @@ async def ocr_service_bill(file: UploadFile = File(...), user: dict = Depends(ge
         api_key=llm_key,
         session_id=f"bill-ocr-{uuid.uuid4()}",
         system_message=system,
-    ).with_model("gemini", "gemini-3-flash-preview")
+    ).with_model("gemini", "gemini-3-pro-preview")
 
     img = ImageContent(image_base64=b64)
     msg = UserMessage(
@@ -1216,14 +1220,28 @@ async def ocr_service_bill(file: UploadFile = File(...), user: dict = Depends(ge
 async def vehicle_service_summary(vehicle_id: str, user: dict = Depends(get_current_user)):
     bills = await db.service_bills.find({"vehicle_id": vehicle_id}, {"_id": 0}).to_list(5000)
     reqs = await db.service_requests.find({"vehicle_id": vehicle_id}, {"_id": 0}).to_list(5000)
-    total = sum((b.get("total_amount", 0) or 0) for b in bills)
+    logs = await db.service_logs.find({"vehicle_id": vehicle_id}, {"_id": 0}).to_list(5000)
+    refuels = await db.refuels.find({"vehicle_id": vehicle_id}, {"_id": 0}).sort("refuelled_at", 1).to_list(5000)
+    total_service = sum((b.get("total_amount", 0) or 0) for b in bills)
+    total_fuel = sum((r.get("amount", 0) or 0) for r in refuels)
+    total_km = 0
+    if len(refuels) >= 2:
+        total_km = max(0, refuels[-1]["odometer"] - refuels[0]["odometer"])
+    routine_count = sum(1 for lg in logs if lg.get("kind") == "routine")
+    repair_count = sum(1 for lg in logs if lg.get("kind") == "repair")
     return {
         "vehicle_id": vehicle_id,
         "bill_count": len(bills),
-        "total_service_amount": round(total, 2),
+        "total_service_amount": round(total_service, 2),
+        "total_fuel_amount": round(total_fuel, 2),
+        "total_amount": round(total_service + total_fuel, 2),
+        "total_km": round(total_km, 2),
+        "tco_per_km": round((total_service + total_fuel) / total_km, 2) if total_km > 0 else None,
         "request_count": len(reqs),
         "pending_requests": len([r for r in reqs if r.get("status") == "pending"]),
         "approved_requests": len([r for r in reqs if r.get("status") == "approved"]),
+        "routine_count": routine_count,
+        "repair_count": repair_count,
     }
 
 
@@ -1249,6 +1267,220 @@ async def read_notification(nid: str, user: dict = Depends(get_current_user)):
 async def read_all_notifications(user: dict = Depends(get_current_user)):
     await db.notifications.update_many({"user_id": user["id"], "read": False}, {"$set": {"read": True}})
     return {"ok": True}
+
+
+# ---------- Service Logs (quick log of routine service or repair) ----------
+class ServiceLogIn(BaseModel):
+    vehicle_id: str
+    kind: Literal["routine", "repair"]
+    odometer: float
+    title: Optional[str] = None
+    date: Optional[str] = None  # ISO or YYYY-MM-DD; server defaults to now
+
+
+@api.post("/service-logs")
+async def create_service_log(data: ServiceLogIn, user: dict = Depends(get_current_user)):
+    if not await db.vehicles.find_one({"id": data.vehicle_id}):
+        raise HTTPException(400, "Vehicle not found")
+    if data.kind == "repair" and not (data.title and data.title.strip()):
+        raise HTTPException(400, "Repair title is required")
+    doc = data.model_dump()
+    doc["id"] = str(uuid.uuid4())
+    doc["user_id"] = user["id"]
+    doc["date"] = data.date or iso(now_utc())
+    if data.kind == "routine":
+        doc["title"] = "Routine service"
+    doc["created_at"] = iso(now_utc())
+    await db.service_logs.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+@api.get("/service-logs")
+async def list_service_logs(
+    vehicle_id: Optional[str] = None,
+    kind: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
+    q: dict = {}
+    if user["role"] != "admin":
+        q["user_id"] = user["id"]
+    if vehicle_id:
+        q["vehicle_id"] = vehicle_id
+    if kind:
+        q["kind"] = kind
+    docs = await db.service_logs.find(q, {"_id": 0}).sort("date", -1).to_list(2000)
+    return docs
+
+
+@api.delete("/service-logs/{lid}")
+async def delete_service_log(lid: str, user: dict = Depends(get_current_user)):
+    doc = await db.service_logs.find_one({"id": lid})
+    if not doc:
+        raise HTTPException(404, "Not found")
+    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+        raise HTTPException(403, "Not allowed")
+    await db.service_logs.delete_one({"id": lid})
+    return {"ok": True}
+
+
+# ---------- Service Reminders ----------
+def _months_between(iso_a: str, iso_b: str) -> float:
+    try:
+        a = datetime.fromisoformat(iso_a.replace("Z", "+00:00"))
+        b = datetime.fromisoformat(iso_b.replace("Z", "+00:00"))
+        return (b - a).days / 30.4375
+    except Exception:
+        return 0.0
+
+
+@api.get("/reports/service-reminders")
+async def service_reminders(user: dict = Depends(get_current_user)):
+    vehicles = await db.vehicles.find({}, {"_id": 0}).to_list(1000)
+    now_iso = iso(now_utc())
+    out = []
+    for v in vehicles:
+        last_fuel = await db.refuels.find_one({"vehicle_id": v["id"]}, sort=[("refuelled_at", -1)])
+        last_routine = await db.service_logs.find_one(
+            {"vehicle_id": v["id"], "kind": "routine"}, sort=[("date", -1)]
+        )
+        interval_km = v.get("service_interval_km") or 10000
+        interval_months = v.get("service_interval_months") or 6
+        current_odo = (last_fuel or {}).get("odometer") or v.get("initial_odometer") or 0
+        last_service_odo = (last_routine or {}).get("odometer") or v.get("initial_odometer") or 0
+        km_since = max(0, current_odo - last_service_odo)
+        months_since = _months_between((last_routine or {}).get("date") or v.get("created_at") or now_iso, now_iso)
+        due_km = interval_km - km_since
+        due_months = interval_months - months_since
+        overdue = km_since >= interval_km or months_since >= interval_months
+        soon = (not overdue) and (due_km <= interval_km * 0.15 or due_months <= 0.5)
+        out.append({
+            "vehicle_id": v["id"],
+            "number": v["number"],
+            "name": v["name"],
+            "current_odometer": current_odo,
+            "last_service_odometer": last_service_odo,
+            "last_service_date": (last_routine or {}).get("date"),
+            "km_since_service": round(km_since, 2),
+            "months_since_service": round(months_since, 2),
+            "interval_km": interval_km,
+            "interval_months": interval_months,
+            "km_remaining": round(due_km, 2),
+            "months_remaining": round(due_months, 2),
+            "status": "overdue" if overdue else ("due_soon" if soon else "ok"),
+        })
+    return out
+
+
+# ---------- Vehicle unified timeline (fuel + service) ----------
+@api.get("/reports/vehicle-timeline/{vehicle_id}")
+async def vehicle_timeline(
+    vehicle_id: str,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    sort: Literal["odometer", "date"] = "odometer",
+    user: dict = Depends(get_current_user),
+):
+    if not await db.vehicles.find_one({"id": vehicle_id}):
+        raise HTTPException(404, "Vehicle not found")
+    range_q: dict = {}
+    if date_from or date_to:
+        r: dict = {}
+        if date_from:
+            r["$gte"] = date_from
+        if date_to:
+            r["$lte"] = (date_to + "T23:59:59Z") if len(date_to) == 10 else date_to
+        range_q = r
+    refuels_q = {"vehicle_id": vehicle_id}
+    logs_q = {"vehicle_id": vehicle_id}
+    bills_q = {"vehicle_id": vehicle_id}
+    if range_q:
+        refuels_q["refuelled_at"] = range_q
+        logs_q["date"] = range_q
+        bills_q["date"] = range_q
+    refuels = await db.refuels.find(refuels_q, {"_id": 0}).to_list(5000)
+    logs = await db.service_logs.find(logs_q, {"_id": 0}).to_list(5000)
+    bills = await db.service_bills.find(bills_q, {"_id": 0}).to_list(5000)
+
+    events = []
+    for r in refuels:
+        events.append({
+            "kind": "fuel",
+            "date": r.get("refuelled_at"),
+            "odometer": r.get("odometer"),
+            "amount": r.get("amount") or 0,
+            "title": f"{(r.get('litres') or 0):.2f} L @ ₹{(r.get('rate') or 0):.2f}",
+            "detail": r.get("station"),
+            "fuel_type": r.get("fuel_type"),
+            "id": r.get("id"),
+        })
+    for lg in logs:
+        events.append({
+            "kind": lg.get("kind"),  # "routine" or "repair"
+            "date": lg.get("date"),
+            "odometer": lg.get("odometer"),
+            "amount": 0,
+            "title": lg.get("title") or ("Routine service" if lg.get("kind") == "routine" else "Repair"),
+            "detail": None,
+            "id": lg.get("id"),
+        })
+    for b in bills:
+        events.append({
+            "kind": "bill",
+            "date": b.get("date"),
+            "odometer": None,
+            "amount": b.get("total_amount") or 0,
+            "title": b.get("vendor") or "Service bill",
+            "detail": (b.get("items") or [None])[0] if b.get("items") else None,
+            "items_count": len(b.get("items") or []),
+            "id": b.get("id"),
+        })
+    # Sort
+    if sort == "odometer":
+        events.sort(key=lambda e: (e.get("odometer") is None, e.get("odometer") or 0, e.get("date") or ""))
+    else:
+        events.sort(key=lambda e: e.get("date") or "")
+
+    total_fuel = sum((r.get("amount") or 0) for r in refuels)
+    total_service = sum((b.get("total_amount") or 0) for b in bills)
+    total_amount = total_fuel + total_service
+    # km driven within window
+    if len(refuels) >= 2:
+        sorted_r = sorted(refuels, key=lambda x: x.get("refuelled_at") or "")
+        total_km = max(0, (sorted_r[-1].get("odometer") or 0) - (sorted_r[0].get("odometer") or 0))
+    else:
+        total_km = 0
+    return {
+        "vehicle_id": vehicle_id,
+        "events": events,
+        "totals": {
+            "fuel": round(total_fuel, 2),
+            "service": round(total_service, 2),
+            "total": round(total_amount, 2),
+            "km": round(total_km, 2),
+            "refuel_count": len(refuels),
+            "log_count": len(logs),
+            "bill_count": len(bills),
+            "cost_per_km": round(total_amount / total_km, 2) if total_km > 0 else None,
+        },
+    }
+
+
+# ---------- Routine service analytics ----------
+@api.get("/reports/routine-analysis/{vehicle_id}")
+async def routine_analysis(vehicle_id: str, user: dict = Depends(get_current_user)):
+    logs = await db.service_logs.find(
+        {"vehicle_id": vehicle_id, "kind": "routine"}, {"_id": 0}
+    ).sort("odometer", 1).to_list(2000)
+    if len(logs) < 2:
+        return {"vehicle_id": vehicle_id, "count": len(logs), "avg_km_between": None, "intervals": [], "logs": logs}
+    intervals = []
+    for i in range(1, len(logs)):
+        km = (logs[i]["odometer"] or 0) - (logs[i - 1]["odometer"] or 0)
+        if km >= 0:
+            intervals.append({"from_odo": logs[i - 1]["odometer"], "to_odo": logs[i]["odometer"], "km": round(km, 2), "date": logs[i]["date"]})
+    avg = round(sum(x["km"] for x in intervals) / len(intervals), 2) if intervals else None
+    return {"vehicle_id": vehicle_id, "count": len(logs), "avg_km_between": avg, "intervals": intervals, "logs": logs}
 
 
 # ---------- Reports ----------
@@ -1558,6 +1790,9 @@ async def on_start():
     await db.service_bills.create_index([("vehicle_id", 1), ("date", -1)])
     await db.notifications.create_index("id", unique=True)
     await db.notifications.create_index([("user_id", 1), ("read", 1), ("created_at", -1)])
+    await db.service_logs.create_index("id", unique=True)
+    await db.service_logs.create_index([("vehicle_id", 1), ("date", -1)])
+    await db.service_logs.create_index([("vehicle_id", 1), ("kind", 1), ("odometer", 1)])
     # seed default fuel prices
     if not await db.settings.find_one({"key": "fuel_prices"}):
         await db.settings.insert_one({

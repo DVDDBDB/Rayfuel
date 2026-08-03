@@ -5,9 +5,10 @@ import { downloadCsv } from "@/lib/csv";
 import {
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend,
 } from "recharts";
-import { ArrowLeft, Download, Fuel, Gauge, TrendingUp, Trash2, Plus, Car, Wrench } from "lucide-react";
+import { ArrowLeft, Download, Fuel, Gauge, TrendingUp, Trash2, Plus, Car, Wrench, Clock, AlertTriangle } from "lucide-react";
 import { toast } from "sonner";
 import ReceiptViewer, { ReceiptEmpty } from "@/components/ReceiptViewer";
+import DateRangePicker, { useDateRange } from "@/components/DateRangePicker";
 
 const INR = (n) => `₹${(n ?? 0).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
 
@@ -19,17 +20,22 @@ export default function VehicleDetail() {
   const [trend, setTrend] = useState([]);
   const [serviceSummary, setServiceSummary] = useState(null);
   const [serviceBills, setServiceBills] = useState([]);
+  const [timeline, setTimeline] = useState(null);
+  const [routine, setRoutine] = useState(null);
   const [loading, setLoading] = useState(true);
+  const range = useDateRange("all");
 
   const load = async () => {
     setLoading(true);
     try {
-      const [vs, rs, ts, ss, sb] = await Promise.all([
+      const [vs, rs, ts, ss, sb, tl, ra] = await Promise.all([
         api.get("/vehicles"),
         api.get("/refuels", { params: { vehicle_id: id, limit: 1000 } }),
         api.get(`/reports/economy/${id}`),
         api.get(`/reports/vehicle-service-summary/${id}`),
         api.get("/service-bills", { params: { vehicle_id: id } }),
+        api.get(`/reports/vehicle-timeline/${id}`, { params: { sort: "odometer", ...range.params } }),
+        api.get(`/reports/routine-analysis/${id}`),
       ]);
       const v = vs.data.find((x) => x.id === id);
       if (!v) {
@@ -42,6 +48,8 @@ export default function VehicleDetail() {
       setTrend(ts.data.trend || []);
       setServiceSummary(ss.data);
       setServiceBills(sb.data);
+      setTimeline(tl.data);
+      setRoutine(ra.data);
     } catch (e) {
       toast.error(formatApiError(e));
     } finally {
@@ -52,7 +60,7 @@ export default function VehicleDetail() {
   useEffect(() => {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
+  }, [id, range.preset, range.from, range.to]);
 
   const stats = useMemo(() => {
     if (!refuels.length) return { total_amount: 0, total_litres: 0, total_km: 0, avg_mileage: null, cost_per_km: null };
@@ -170,13 +178,97 @@ export default function VehicleDetail() {
       </div>
 
       {/* Stat grid */}
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 sm:gap-6">
+      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-7 gap-4 sm:gap-6">
         <Stat label="TOTAL SPENT" value={INR(stats.total_amount)} icon={<Fuel size={14} />} testid="stat-total-spent" />
         <Stat label="LITRES" value={`${stats.total_litres.toFixed(1)} L`} icon={<Gauge size={14} />} testid="stat-total-litres" />
         <Stat label="KM DRIVEN" value={`${Math.round(stats.total_km).toLocaleString()} km`} icon={<TrendingUp size={14} />} testid="stat-total-km" />
         <Stat label="AVG MILEAGE" value={stats.avg_mileage ? `${stats.avg_mileage} km/l` : "—"} icon={<Gauge size={14} />} testid="stat-avg-mileage" accent />
         <Stat label="COST / KM" value={stats.cost_per_km ? `₹${stats.cost_per_km}` : "—"} icon={<Fuel size={14} />} testid="stat-cost-per-km" />
         <Stat label="SERVICE & REPAIR" value={INR(serviceSummary?.total_service_amount)} icon={<Wrench size={14} />} testid="stat-service-amount" />
+        <Stat label="TCO / KM" value={serviceSummary?.tco_per_km ? `₹${serviceSummary.tco_per_km}` : "—"} icon={<TrendingUp size={14} />} testid="stat-tco-per-km" accent />
+      </div>
+
+      {/* Routine analysis */}
+      {routine && routine.count > 0 && (
+        <div className="ft-card p-6" data-testid="routine-analysis-card">
+          <div className="flex items-center justify-between flex-wrap gap-3">
+            <div>
+              <p className="ft-overline flex items-center gap-2"><Clock size={12} className="text-[#FF5A1F]" /> ROUTINE SERVICE CADENCE</p>
+              <h3 className="font-display text-2xl font-bold tracking-tight mt-1">
+                {routine.count} routine service{routine.count === 1 ? "" : "s"} on record
+              </h3>
+            </div>
+            <div className="text-right">
+              <p className="ft-overline">AVG KM BETWEEN</p>
+              <p className="font-mono text-3xl font-medium text-[#FF5A1F]">
+                {routine.avg_km_between ? `${Math.round(routine.avg_km_between).toLocaleString()} km` : "—"}
+              </p>
+              <p className="text-xs text-[#737373]">interval: every {vehicle.service_interval_km || 10000} km</p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Unified timeline (fuel + service) */}
+      <div className="ft-card p-6 space-y-4" data-testid="unified-timeline-card">
+        <div className="flex items-center justify-between flex-wrap gap-3">
+          <div>
+            <p className="ft-overline">UNIFIED TIMELINE</p>
+            <h3 className="font-display text-2xl font-bold tracking-tight mt-1">Every fuel + service event, sorted by odometer</h3>
+          </div>
+          {timeline?.totals && (
+            <div className="text-right text-sm">
+              <p className="ft-overline">RANGE TOTALS</p>
+              <p className="font-mono">
+                Fuel <span className="text-white">{INR(timeline.totals.fuel)}</span>
+                {" · "} Service <span className="text-white">{INR(timeline.totals.service)}</span>
+              </p>
+              <p className="font-mono text-[#FF5A1F] text-lg">Total {INR(timeline.totals.total)}</p>
+            </div>
+          )}
+        </div>
+        <DateRangePicker
+          preset={range.preset} setPreset={range.setPreset}
+          from={range.from} setFrom={range.setFrom}
+          to={range.to} setTo={range.setTo}
+          testidPrefix="vd-"
+        />
+        {timeline && timeline.events.length > 0 ? (
+          <div className="overflow-auto">
+            <table className="w-full" data-testid="unified-timeline-table">
+              <thead>
+                <tr>
+                  {["Odometer", "Date", "Kind", "Title", "Detail", "Amount"].map((h) => (
+                    <th key={h} className="text-left py-3 px-3 text-xs uppercase tracking-wider font-bold text-[#737373] border-b border-[#262626]">{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="font-mono text-sm">
+                {timeline.events.map((e, i) => (
+                  <tr key={`${e.kind}-${e.id || i}`} className="border-b border-[#262626] hover:bg-[#1A1A1A] transition-colors">
+                    <td className="py-3 px-3 text-right text-white">{e.odometer != null ? `${Number(e.odometer).toLocaleString()} km` : "—"}</td>
+                    <td className="py-3 px-3 text-[#A3A3A3]">{(e.date || "").slice(0, 10)}</td>
+                    <td className="py-3 px-3">
+                      <span className={`px-2 py-0.5 text-xs font-bold uppercase tracking-wider border ${
+                        e.kind === "fuel" ? "border-[#FF5A1F]/40 bg-[#FF5A1F]/10 text-[#FF5A1F]"
+                        : e.kind === "routine" ? "border-[#10B981]/40 bg-[#10B981]/10 text-[#10B981]"
+                        : e.kind === "repair" ? "border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B]"
+                        : "border-[#3B82F6]/40 bg-[#3B82F6]/10 text-[#3B82F6]"
+                      }`}>{e.kind}</span>
+                    </td>
+                    <td className="py-3 px-3 text-white">{e.title || "—"}</td>
+                    <td className="py-3 px-3 text-[#A3A3A3] max-w-xs truncate">
+                      {typeof e.detail === "string" ? e.detail : (e.detail?.description || (e.items_count ? `${e.items_count} items` : "—"))}
+                    </td>
+                    <td className="py-3 px-3 text-right text-white font-bold">{e.amount ? INR(e.amount) : "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="text-[#A3A3A3] text-center py-6">No events in this range.</p>
+        )}
       </div>
 
       {/* Trend chart */}

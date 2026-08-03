@@ -4,10 +4,11 @@ import { useAuth } from "@/context/AuthContext";
 import { Link } from "react-router-dom";
 import {
   Wrench, PlusCircle, Camera, ImagePlus, ScanLine, Loader2, Check, X, Trash2,
-  ClipboardList, Receipt, Sparkles, AlertTriangle, CheckCircle2, ChevronRight,
+  ClipboardList, Receipt, Sparkles, AlertTriangle, CheckCircle2, ChevronRight, ClipboardCheck, Zap,
 } from "lucide-react";
 import { toast } from "sonner";
 import ReceiptViewer, { ReceiptEmpty } from "@/components/ReceiptViewer";
+import QuickLogModal from "@/components/QuickLogModal";
 
 const INR = (n) => `₹${(n ?? 0).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
 const URGENCY = {
@@ -27,26 +28,47 @@ export default function Service() {
   const isAdmin = user?.role === "admin";
   const [tab, setTab] = useState("requests");
   const [vehicles, setVehicles] = useState([]);
+  const [quickLogOpen, setQuickLogOpen] = useState(false);
+  const [quickLogKind, setQuickLogKind] = useState("routine");
+  const [logsReloadKey, setLogsReloadKey] = useState(0);
 
   useEffect(() => {
     api.get("/vehicles").then((r) => setVehicles(r.data)).catch(() => {});
   }, []);
 
+  const openQuickLog = (kind) => {
+    setQuickLogKind(kind);
+    setQuickLogOpen(true);
+  };
+
   return (
     <div className="space-y-8">
-      <div>
-        <p className="ft-overline mb-2">SERVICE & REPAIR</p>
-        <h1 className="font-display text-4xl sm:text-5xl font-black tracking-tighter leading-none">Workshop</h1>
-        <p className="mt-3 text-[#A3A3A3] max-w-2xl">
-          {isAdmin
-            ? "Approve driver requests, upload workshop bills (with OCR), and track service spend per vehicle."
-            : "Raise service requests, upload your workshop bills — even snap them and let AI read the details."}
-        </p>
+      <div className="flex items-start justify-between gap-4 flex-wrap">
+        <div>
+          <p className="ft-overline mb-2">SERVICE & REPAIR</p>
+          <h1 className="font-display text-4xl sm:text-5xl font-black tracking-tighter leading-none">Workshop</h1>
+          <p className="mt-3 text-[#A3A3A3] max-w-2xl">
+            {isAdmin
+              ? "Approve driver requests, upload workshop bills (with AI), log routine services, and track service spend per vehicle."
+              : "Raise service requests, upload workshop bills — even snap them and let AI read the details."}
+          </p>
+        </div>
+        <div className="flex gap-2 flex-wrap">
+          <button onClick={() => openQuickLog("routine")} className="border border-[#FF5A1F]/40 text-[#FF5A1F] px-4 py-2 font-bold inline-flex items-center gap-2 hover:bg-[#FF5A1F] hover:text-black transition-colors" data-testid="quick-log-routine">
+            <ClipboardCheck size={14} /> Log Routine
+          </button>
+          <button onClick={() => openQuickLog("repair")} className="border border-[#FF5A1F]/40 text-[#FF5A1F] px-4 py-2 font-bold inline-flex items-center gap-2 hover:bg-[#FF5A1F] hover:text-black transition-colors" data-testid="quick-log-repair">
+            <Zap size={14} /> Log Repair
+          </button>
+        </div>
       </div>
 
       <div className="flex gap-1 border-b border-[#262626] overflow-x-auto">
         <TabBtn active={tab === "requests"} onClick={() => setTab("requests")} testid="service-tab-requests">
           <ClipboardList size={14} /> Requests
+        </TabBtn>
+        <TabBtn active={tab === "logs"} onClick={() => setTab("logs")} testid="service-tab-logs">
+          <ClipboardCheck size={14} /> Logs
         </TabBtn>
         <TabBtn active={tab === "bills"} onClick={() => setTab("bills")} testid="service-tab-bills">
           <Receipt size={14} /> Bills
@@ -54,7 +76,16 @@ export default function Service() {
       </div>
 
       {tab === "requests" && <RequestsPanel vehicles={vehicles} isAdmin={isAdmin} user={user} />}
+      {tab === "logs" && <LogsPanel vehicles={vehicles} isAdmin={isAdmin} reloadKey={logsReloadKey} />}
       {tab === "bills" && <BillsPanel vehicles={vehicles} isAdmin={isAdmin} />}
+
+      <QuickLogModal
+        open={quickLogOpen}
+        onClose={() => setQuickLogOpen(false)}
+        onSaved={() => setLogsReloadKey((k) => k + 1)}
+        vehicles={vehicles}
+        defaultKind={quickLogKind}
+      />
     </div>
   );
 }
@@ -383,6 +414,101 @@ function BillsPanel({ vehicles, isAdmin }) {
   );
 }
 
+/* ============ Logs (routine + repair quick log history) ============ */
+function LogsPanel({ vehicles, reloadKey }) {
+  const [logs, setLogs] = useState([]);
+  const [vehicleId, setVehicleId] = useState("");
+  const [kindFilter, setKindFilter] = useState("");
+  const [loading, setLoading] = useState(true);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const params = {};
+      if (vehicleId) params.vehicle_id = vehicleId;
+      if (kindFilter) params.kind = kindFilter;
+      const { data } = await api.get("/service-logs", { params });
+      setLogs(data);
+    } finally { setLoading(false); }
+  };
+  useEffect(() => { load(); /* eslint-disable-next-line */ }, [vehicleId, kindFilter, reloadKey]);
+
+  const remove = async (l) => {
+    if (!window.confirm("Delete this log entry?")) return;
+    try {
+      await api.delete(`/service-logs/${l.id}`);
+      toast.success("Deleted");
+      load();
+    } catch (e) { toast.error(formatApiError(e)); }
+  };
+
+  const vehById = Object.fromEntries(vehicles.map((v) => [v.id, v]));
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center flex-wrap gap-3">
+        <span className="ft-overline">FILTER</span>
+        <select value={vehicleId} onChange={(e) => setVehicleId(e.target.value)} className="bg-[#0A0A0A] border border-[#262626] px-3 py-2 font-mono text-white focus:outline-none focus:border-[#FF5A1F]" data-testid="logs-vehicle-filter">
+          <option value="">All vehicles</option>
+          {vehicles.map((v) => (<option key={v.id} value={v.id}>{`${v.number} · ${v.name}`}</option>))}
+        </select>
+        <div className="flex gap-1">
+          {[{ k: "", l: "All" }, { k: "routine", l: "Routine" }, { k: "repair", l: "Repair" }].map((o) => (
+            <button
+              key={o.k || "all"}
+              onClick={() => setKindFilter(o.k)}
+              className={`px-3 py-1.5 text-xs font-bold uppercase tracking-wider border transition-colors ${kindFilter === o.k ? "bg-[#FF5A1F] text-black border-[#FF5A1F]" : "border-[#262626] text-[#A3A3A3] hover:text-white hover:border-[#FF5A1F]"}`}
+              data-testid={`logs-kind-${o.k || "all"}`}
+            >
+              {o.l}
+            </button>
+          ))}
+        </div>
+        <span className="ml-auto text-[#737373] text-xs font-mono">{logs.length} entries</span>
+      </div>
+
+      <div className="ft-card p-0 overflow-auto">
+        {loading ? (<div className="p-12 text-center text-[#737373]">Loading…</div>)
+         : logs.length === 0 ? (<div className="p-12 text-center text-[#A3A3A3]">No logs yet. Use "Log Routine" or "Log Repair" above.</div>)
+         : (
+          <table className="w-full" data-testid="logs-table">
+            <thead>
+              <tr>
+                {["Date", "Kind", "Vehicle", "Odometer", "Title", ""].map((h) => (
+                  <th key={h} className="text-left py-4 px-3 text-xs uppercase tracking-wider font-bold text-[#737373] border-b border-[#262626]">{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="font-mono text-sm">
+              {logs.map((l) => {
+                const v = vehById[l.vehicle_id];
+                return (
+                  <tr key={l.id} className="border-b border-[#262626] hover:bg-[#1A1A1A] transition-colors" data-testid={`log-row-${l.id}`}>
+                    <td className="py-3 px-3 text-[#A3A3A3]">{(l.date || "").slice(0, 10)}</td>
+                    <td className="py-3 px-3">
+                      <span className={`px-2 py-0.5 text-xs font-bold uppercase tracking-wider border ${l.kind === "routine" ? "border-[#10B981]/40 bg-[#10B981]/10 text-[#10B981]" : "border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B]"}`}>
+                        {l.kind}
+                      </span>
+                    </td>
+                    <td className="py-3 px-3">{v ? <Link to={`/vehicles/${v.id}`} className="text-[#FF5A1F] hover:underline">{v.number}</Link> : "—"}</td>
+                    <td className="py-3 px-3 text-right text-white">{Number(l.odometer).toLocaleString()} km</td>
+                    <td className="py-3 px-3 text-[#A3A3A3]">{l.title || "—"}</td>
+                    <td className="py-3 px-3 text-right">
+                      <button onClick={() => remove(l)} className="text-[#EF4444] hover:bg-[#EF4444] hover:text-white p-2 transition-colors" data-testid={`log-delete-${l.id}`}>
+                        <Trash2 size={14} />
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function NewBillForm({ vehicles, onSaved }) {
   const [file, setFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState(null);
@@ -390,6 +516,7 @@ function NewBillForm({ vehicles, onSaved }) {
   const [saving, setSaving] = useState(false);
   const cameraRef = useRef(null);
   const galleryRef = useRef(null);
+  const [availableRequests, setAvailableRequests] = useState([]);
   const [form, setForm] = useState({
     vehicle_id: vehicles[0]?.id || "",
     date: new Date().toISOString().slice(0, 10),
@@ -397,7 +524,16 @@ function NewBillForm({ vehicles, onSaved }) {
     vendor: "",
     remarks: "",
     items: [],
+    service_request_id: "",
   });
+
+  // Load requests eligible for matching for the currently selected vehicle
+  useEffect(() => {
+    if (!form.vehicle_id) return setAvailableRequests([]);
+    api.get("/service-requests", { params: { vehicle_id: form.vehicle_id } })
+      .then((r) => setAvailableRequests(r.data.filter((x) => ["approved", "completed"].includes(x.status))))
+      .catch(() => setAvailableRequests([]));
+  }, [form.vehicle_id]);
 
   const onPickFile = (f) => {
     if (!f) return;
@@ -446,6 +582,7 @@ function NewBillForm({ vehicles, onSaved }) {
         total_amount: Number(form.total_amount),
         vendor: form.vendor || null,
         remarks: form.remarks || null,
+        service_request_id: form.service_request_id || null,
         items: (form.items || []).map((it) => ({ description: it.description, cost: Number(it.cost) || 0 })).filter((it) => it.description),
       };
       const { data: created } = await api.post("/service-bills", payload);
@@ -558,6 +695,24 @@ function NewBillForm({ vehicles, onSaved }) {
           <div>
             <label className="ft-overline block mb-2">Remarks</label>
             <textarea rows={2} value={form.remarks} onChange={(e) => setForm({ ...form, remarks: e.target.value })} className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F]" data-testid="bill-remarks" />
+          </div>
+
+          <div>
+            <label className="ft-overline block mb-2">Match to service request (optional)</label>
+            <select
+              value={form.service_request_id}
+              onChange={(e) => setForm({ ...form, service_request_id: e.target.value })}
+              className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F]"
+              data-testid="bill-match-request"
+            >
+              <option value="">— No match —</option>
+              {availableRequests.map((r) => (
+                <option key={r.id} value={r.id}>{`${r.title} · ${r.status} · est ₹${r.estimated_cost}`}</option>
+              ))}
+            </select>
+            {availableRequests.length === 0 && form.vehicle_id && (
+              <p className="text-xs text-[#737373] mt-1">No approved/completed requests for this vehicle to match.</p>
+            )}
           </div>
 
           <button type="submit" disabled={saving} className="w-full bg-[#FF5A1F] text-black px-6 py-3 font-bold inline-flex items-center justify-center gap-2 hover:bg-[#E04F1A] transition-colors disabled:opacity-60" data-testid="bill-submit">

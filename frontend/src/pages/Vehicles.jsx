@@ -11,7 +11,7 @@ export default function Vehicles() {
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [form, setForm] = useState({ number: "", name: "", fuel_type: "Petrol", initial_odometer: 0 });
+  const [form, setForm] = useState({ number: "", name: "", fuel_type: "Petrol", initial_odometer: 0, service_interval_km: 10000, service_interval_months: 6 });
 
   const load = async () => {
     setLoading(true);
@@ -28,9 +28,9 @@ export default function Vehicles() {
     e.preventDefault();
     setSaving(true);
     try {
-      await api.post("/vehicles", { ...form, initial_odometer: Number(form.initial_odometer) });
+      await api.post("/vehicles", { ...form, initial_odometer: Number(form.initial_odometer), service_interval_km: Number(form.service_interval_km) || 10000, service_interval_months: Number(form.service_interval_months) || 6 });
       toast.success("Vehicle added");
-      setForm({ number: "", name: "", fuel_type: "Petrol", initial_odometer: 0 });
+      setForm({ number: "", name: "", fuel_type: "Petrol", initial_odometer: 0, service_interval_km: 10000, service_interval_months: 6 });
       setShowForm(false);
       load();
     } catch (e2) {
@@ -112,6 +112,26 @@ export default function Vehicles() {
               onChange={(e) => setForm({ ...form, initial_odometer: e.target.value })}
               className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] transition-colors duration-200"
               data-testid="vehicle-odo-input"
+            />
+          </div>
+          <div>
+            <label className="ft-overline block mb-2">Service interval (km)</label>
+            <input
+              type="number"
+              value={form.service_interval_km}
+              onChange={(e) => setForm({ ...form, service_interval_km: e.target.value })}
+              className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] transition-colors duration-200"
+              data-testid="vehicle-interval-km"
+            />
+          </div>
+          <div>
+            <label className="ft-overline block mb-2">Service interval (months)</label>
+            <input
+              type="number"
+              value={form.service_interval_months}
+              onChange={(e) => setForm({ ...form, service_interval_months: e.target.value })}
+              className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] transition-colors duration-200"
+              data-testid="vehicle-interval-months"
             />
           </div>
           <div className="md:col-span-4 flex justify-end">
