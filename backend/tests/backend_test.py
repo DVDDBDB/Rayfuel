@@ -716,7 +716,8 @@ class TestIter6ServiceRequests:
     def test_create_and_list_and_role_scoping(self, admin_token, user_token, admin_user):
         vid = self._mk_vehicle(admin_token)
         # user creates
-        payload = {"vehicle_id": vid, "title": "Brake pads", "description": "Front left grinding",
+        payload = {"vehicle_id": vid, "kind": "repair", "odometer": 10000,
+                   "title": "Brake pads", "description": "Front left grinding",
                    "reason": "safety", "estimated_cost": 3500, "estimated_date": "2026-08-10",
                    "urgency": "high"}
         r = requests.post(f"{API}/service-requests", headers=_hdr(user_token), json=payload)
@@ -758,7 +759,8 @@ class TestIter6ServiceRequests:
         vid = self._mk_vehicle(admin_token)
         # request to approve
         rid1 = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
-                             json={"vehicle_id": vid, "title": "Oil change", "description": "10k service",
+                             json={"vehicle_id": vid, "kind": "routine", "odometer": 12000,
+                                   "title": "Oil change", "description": "10k service",
                                    "estimated_cost": 2000}).json()["id"]
 
         # non-admin cannot approve
@@ -789,7 +791,9 @@ class TestIter6ServiceRequests:
 
         # reject flow
         rid2 = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
-                             json={"vehicle_id": vid, "title": "Wheel align",
+                             json={"vehicle_id": vid, "kind": "repair", "odometer": 12500,
+                                   "reason": "pulling right",
+                                   "title": "Wheel align",
                                    "description": "pulling right", "estimated_cost": 500}).json()["id"]
         r_rej = requests.post(f"{API}/service-requests/{rid2}/reject",
                               headers=_hdr(admin_token), json={"admin_note": "Do it later"})
@@ -813,7 +817,8 @@ class TestIter6ServiceRequests:
     def test_complete_owner_and_admin_and_state_guard(self, admin_token, user_token):
         vid = self._mk_vehicle(admin_token)
         rid = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
-                            json={"vehicle_id": vid, "title": "T", "description": "D",
+                            json={"vehicle_id": vid, "kind": "routine", "odometer": 13000,
+                                  "title": "T", "description": "D",
                                   "estimated_cost": 100}).json()["id"]
         # Cannot complete while pending
         rc = requests.post(f"{API}/service-requests/{rid}/complete", headers=_hdr(user_token))
@@ -828,7 +833,8 @@ class TestIter6ServiceRequests:
 
         # admin can complete too — new request approved
         rid2 = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
-                             json={"vehicle_id": vid, "title": "T2", "description": "D2",
+                             json={"vehicle_id": vid, "kind": "routine", "odometer": 13500,
+                                   "title": "T2", "description": "D2",
                                    "estimated_cost": 50}).json()["id"]
         requests.post(f"{API}/service-requests/{rid2}/approve", headers=_hdr(admin_token), json={})
         rc3 = requests.post(f"{API}/service-requests/{rid2}/complete", headers=_hdr(admin_token))
@@ -842,13 +848,15 @@ class TestIter6ServiceRequests:
         vid = self._mk_vehicle(admin_token)
         # owner-pending: owner can delete
         rid = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
-                            json={"vehicle_id": vid, "title": "X", "description": "d",
+                            json={"vehicle_id": vid, "kind": "routine", "odometer": 14000,
+                                  "title": "X", "description": "d",
                                   "estimated_cost": 10}).json()["id"]
         assert requests.delete(f"{API}/service-requests/{rid}", headers=_hdr(user_token)).status_code == 200
 
         # owner-approved: owner cannot delete (only admin)
         rid2 = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
-                             json={"vehicle_id": vid, "title": "Y", "description": "d",
+                             json={"vehicle_id": vid, "kind": "routine", "odometer": 14500,
+                                   "title": "Y", "description": "d",
                                    "estimated_cost": 10}).json()["id"]
         requests.post(f"{API}/service-requests/{rid2}/approve", headers=_hdr(admin_token), json={})
         r_forbid = requests.delete(f"{API}/service-requests/{rid2}", headers=_hdr(user_token))
@@ -862,7 +870,8 @@ class TestIter6ServiceRequests:
                       json={"name": "X", "email": emailX, "password": "Passw0rd!", "role": "user"})
         tokX = requests.post(f"{API}/auth/login", json={"email": emailX, "password": "Passw0rd!"}).json()["token"]
         rid3 = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
-                             json={"vehicle_id": vid, "title": "Z", "description": "d",
+                             json={"vehicle_id": vid, "kind": "routine", "odometer": 15000,
+                                   "title": "Z", "description": "d",
                                    "estimated_cost": 10}).json()["id"]
         r_other = requests.delete(f"{API}/service-requests/{rid3}", headers=_hdr(tokX))
         assert r_other.status_code == 403
@@ -987,7 +996,8 @@ class TestIter6Notifications:
                             json={"number": f"NT-{uuid.uuid4().hex[:6].upper()}", "name": "NT",
                                   "fuel_type": "Petrol", "initial_odometer": 0}).json()["id"]
         rid = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
-                            json={"vehicle_id": vid, "title": "Notif test", "description": "d",
+                            json={"vehicle_id": vid, "kind": "routine", "odometer": 1000,
+                                  "title": "Notif test", "description": "d",
                                   "estimated_cost": 1}).json()["id"]
 
         # admin list (all + unread_only)
@@ -1012,7 +1022,8 @@ class TestIter6Notifications:
         # generate more admin notifications and use read-all
         for i in range(2):
             requests.post(f"{API}/service-requests", headers=_hdr(user_token),
-                          json={"vehicle_id": vid, "title": f"Bulk {i}", "description": "d",
+                          json={"vehicle_id": vid, "kind": "routine", "odometer": 1500 + i,
+                                "title": f"Bulk {i}", "description": "d",
                                 "estimated_cost": 1})
         ra = requests.post(f"{API}/notifications/read-all", headers=_hdr(admin_token))
         assert ra.status_code == 200
@@ -1336,7 +1347,8 @@ class TestIter7BillMatching:
         vid = vr.json()["id"]
         # create a request
         req = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
-                           json={"vehicle_id": vid, "title": "Brake pads",
+                           json={"vehicle_id": vid, "kind": "repair", "odometer": 5000,
+                                 "title": "Brake pads",
                                  "description": "d", "reason": "wear",
                                  "estimated_cost": 500, "urgency": "normal"})
         assert req.status_code == 200
@@ -1387,3 +1399,117 @@ class TestIter7OCRGemini3Pro:
         for k in ["vendor", "date", "total_amount", "items"]:
             assert k in d
         assert isinstance(d.get("items"), list)
+
+
+
+# ---------- Iteration 10: Simplified New Request shape ----------
+class TestIter10ServiceRequestsSimplified:
+    """Simplified New Request: kind+vehicle+odometer required; repair also requires reason."""
+
+    def _mk_vehicle(self, tok):
+        return requests.post(f"{API}/vehicles", headers=_hdr(tok),
+                             json={"number": f"SR10-{uuid.uuid4().hex[:5].upper()}", "name": "SR10",
+                                   "fuel_type": "Petrol", "initial_odometer": 0}).json()["id"]
+
+    def test_routine_minimal_payload_succeeds(self, admin_token, user_token):
+        vid = self._mk_vehicle(admin_token)
+        r = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                          json={"vehicle_id": vid, "kind": "routine", "odometer": 27500})
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert d["kind"] == "routine"
+        assert d["odometer"] == 27500
+        assert d["title"] == "Routine service"
+        assert d["status"] == "pending"
+        # verify persisted via GET
+        lst = requests.get(f"{API}/service-requests", headers=_hdr(admin_token),
+                           params={"vehicle_id": vid}).json()
+        got = next(x for x in lst if x["id"] == d["id"])
+        assert got["title"] == "Routine service"
+        assert got["odometer"] == 27500
+        requests.delete(f"{API}/service-requests/{d['id']}", headers=_hdr(admin_token))
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+    def test_repair_without_reason_400(self, admin_token, user_token):
+        vid = self._mk_vehicle(admin_token)
+        r = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                          json={"vehicle_id": vid, "kind": "repair", "odometer": 27600})
+        assert r.status_code == 400, r.text
+        assert "reason" in r.text.lower()
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+    def test_repair_with_reason_succeeds_and_title_defaults_to_reason(self, admin_token, user_token):
+        vid = self._mk_vehicle(admin_token)
+        long_reason = "Squeaking noise while braking at low speeds especially after rain " * 3
+        r = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                          json={"vehicle_id": vid, "kind": "repair", "odometer": 27600,
+                                "reason": long_reason})
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert d["kind"] == "repair"
+        assert d["reason"].startswith("Squeaking noise")
+        # title auto-defaulted to reason[:80]
+        assert d["title"] == long_reason.strip()[:80]
+        assert len(d["title"]) <= 80
+        requests.delete(f"{API}/service-requests/{d['id']}", headers=_hdr(admin_token))
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+    def test_missing_odometer_returns_422(self, admin_token, user_token):
+        vid = self._mk_vehicle(admin_token)
+        r = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                          json={"vehicle_id": vid, "kind": "routine"})
+        assert r.status_code == 422
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+    def test_approve_and_notifications_flow_still_works(self, admin_token, user_token):
+        vid = self._mk_vehicle(admin_token)
+        rid = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                            json={"vehicle_id": vid, "kind": "routine", "odometer": 28000}).json()["id"]
+        # admin notified
+        n = requests.get(f"{API}/notifications", headers=_hdr(admin_token),
+                         params={"unread_only": "true"}).json()
+        assert any(rid in (x.get("link") or "") and x.get("kind") == "service_request" for x in n)
+        # approve
+        ap = requests.post(f"{API}/service-requests/{rid}/approve",
+                          headers=_hdr(admin_token), json={"admin_note": "ok"})
+        assert ap.status_code == 200
+        # user notified of approval
+        un = requests.get(f"{API}/notifications", headers=_hdr(user_token)).json()
+        assert any(x.get("kind") == "service_approved" for x in un)
+        requests.delete(f"{API}/service-requests/{rid}", headers=_hdr(admin_token))
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+    def test_vehicle_timeline_includes_approved_service_requests(self, admin_token, user_token):
+        vid = self._mk_vehicle(admin_token)
+        rid = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                            json={"vehicle_id": vid, "kind": "routine", "odometer": 29000}).json()["id"]
+        requests.post(f"{API}/service-requests/{rid}/approve",
+                      headers=_hdr(admin_token), json={})
+        # timeline
+        tl = requests.get(f"{API}/reports/vehicle-timeline/{vid}", headers=_hdr(admin_token)).json()
+        rows = tl if isinstance(tl, list) else tl.get("events") or tl.get("rows") or []
+        matched = [x for x in rows if x.get("odometer") == 29000 and x.get("kind") == "routine"]
+        assert matched, f"routine service request not in timeline: {rows}"
+        requests.delete(f"{API}/service-requests/{rid}", headers=_hdr(admin_token))
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+    def test_service_reminders_use_approved_service_requests(self, admin_token, user_token):
+        # Create vehicle with service interval, then an approved routine service request
+        vr = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
+                           json={"number": f"SREM-{uuid.uuid4().hex[:5].upper()}", "name": "REM",
+                                 "fuel_type": "Petrol", "initial_odometer": 0,
+                                 "service_interval_km": 10000})
+        vid = vr.json()["id"]
+        rid = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                            json={"vehicle_id": vid, "kind": "routine", "odometer": 5000}).json()["id"]
+        requests.post(f"{API}/service-requests/{rid}/approve",
+                      headers=_hdr(admin_token), json={})
+        rem = requests.get(f"{API}/reports/service-reminders", headers=_hdr(admin_token)).json()
+        rows = rem if isinstance(rem, list) else rem.get("vehicles") or []
+        row = next((x for x in rows if x.get("vehicle_id") == vid or (x.get("vehicle") or {}).get("id") == vid), None)
+        assert row, f"reminder row missing for vehicle {vid}: {rows}"
+        # last_service_odometer should now be 5000 (from service-request, not initial_odometer)
+        last = row.get("last_service_odometer")
+        assert last == 5000, f"expected last_service_odometer=5000, got {last}"
+        requests.delete(f"{API}/service-requests/{rid}", headers=_hdr(admin_token))
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))

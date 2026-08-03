@@ -4,11 +4,10 @@ import { useAuth } from "@/context/AuthContext";
 import { Link } from "react-router-dom";
 import {
   Wrench, PlusCircle, Camera, ImagePlus, ScanLine, Loader2, Check, X, Trash2,
-  ClipboardList, Receipt, Sparkles, AlertTriangle, CheckCircle2, ChevronRight, ClipboardCheck, Zap,
+  ClipboardList, Receipt, Sparkles, AlertTriangle, CheckCircle2, ChevronRight, ClipboardCheck,
 } from "lucide-react";
 import { toast } from "sonner";
 import ReceiptViewer, { ReceiptEmpty } from "@/components/ReceiptViewer";
-import QuickLogModal from "@/components/QuickLogModal";
 
 const INR = (n) => `₹${(n ?? 0).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
 const URGENCY = {
@@ -28,47 +27,26 @@ export default function Service() {
   const isAdmin = user?.role === "admin";
   const [tab, setTab] = useState("requests");
   const [vehicles, setVehicles] = useState([]);
-  const [quickLogOpen, setQuickLogOpen] = useState(false);
-  const [quickLogKind, setQuickLogKind] = useState("routine");
-  const [logsReloadKey, setLogsReloadKey] = useState(0);
 
   useEffect(() => {
     api.get("/vehicles").then((r) => setVehicles(r.data)).catch(() => {});
   }, []);
 
-  const openQuickLog = (kind) => {
-    setQuickLogKind(kind);
-    setQuickLogOpen(true);
-  };
-
   return (
     <div className="space-y-8">
-      <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div>
-          <p className="ft-overline mb-2">SERVICE & REPAIR</p>
-          <h1 className="font-display text-4xl sm:text-5xl font-black tracking-tighter leading-none">Workshop</h1>
-          <p className="mt-3 text-[#A3A3A3] max-w-2xl">
-            {isAdmin
-              ? "Approve driver requests, upload workshop bills (with AI), log routine services, and track service spend per vehicle."
-              : "Raise service requests, upload workshop bills — even snap them and let AI read the details."}
-          </p>
-        </div>
-        <div className="flex gap-2 flex-wrap">
-          <button onClick={() => openQuickLog("routine")} className="border border-[#FF5A1F]/40 text-[#FF5A1F] px-4 py-2 font-bold inline-flex items-center gap-2 hover:bg-[#FF5A1F] hover:text-black transition-colors" data-testid="quick-log-routine">
-            <ClipboardCheck size={14} /> Log Routine
-          </button>
-          <button onClick={() => openQuickLog("repair")} className="border border-[#FF5A1F]/40 text-[#FF5A1F] px-4 py-2 font-bold inline-flex items-center gap-2 hover:bg-[#FF5A1F] hover:text-black transition-colors" data-testid="quick-log-repair">
-            <Zap size={14} /> Log Repair
-          </button>
-        </div>
+      <div>
+        <p className="ft-overline mb-2">SERVICE & REPAIR</p>
+        <h1 className="font-display text-4xl sm:text-5xl font-black tracking-tighter leading-none">Workshop</h1>
+        <p className="mt-3 text-[#A3A3A3] max-w-2xl">
+          {isAdmin
+            ? "Approve driver requests, upload workshop bills (with AI), and track service spend per vehicle."
+            : "Raise routine service or repair requests, upload workshop bills — even snap them and let AI read the details."}
+        </p>
       </div>
 
       <div className="flex gap-1 border-b border-[#262626] overflow-x-auto">
         <TabBtn active={tab === "requests"} onClick={() => setTab("requests")} testid="service-tab-requests">
           <ClipboardList size={14} /> Requests
-        </TabBtn>
-        <TabBtn active={tab === "logs"} onClick={() => setTab("logs")} testid="service-tab-logs">
-          <ClipboardCheck size={14} /> Logs
         </TabBtn>
         <TabBtn active={tab === "bills"} onClick={() => setTab("bills")} testid="service-tab-bills">
           <Receipt size={14} /> Bills
@@ -76,16 +54,7 @@ export default function Service() {
       </div>
 
       {tab === "requests" && <RequestsPanel vehicles={vehicles} isAdmin={isAdmin} user={user} />}
-      {tab === "logs" && <LogsPanel vehicles={vehicles} isAdmin={isAdmin} reloadKey={logsReloadKey} />}
       {tab === "bills" && <BillsPanel vehicles={vehicles} isAdmin={isAdmin} />}
-
-      <QuickLogModal
-        open={quickLogOpen}
-        onClose={() => setQuickLogOpen(false)}
-        onSaved={() => setLogsReloadKey((k) => k + 1)}
-        vehicles={vehicles}
-        defaultKind={quickLogKind}
-      />
     </div>
   );
 }
@@ -183,24 +152,27 @@ function RequestsPanel({ vehicles, isAdmin, user }) {
         ) : (
           items.map((r) => {
             const veh = vehicles.find((v) => v.id === r.vehicle_id);
-            const u = URGENCY[r.urgency] || URGENCY.normal;
+            const isRoutine = r.kind === "routine";
             return (
               <div key={r.id} className="ft-card p-5" data-testid={`req-card-${r.id}`}>
                 <div className="flex items-start justify-between gap-4 flex-wrap">
                   <div className="flex-1 min-w-[200px]">
                     <div className="flex items-center gap-2 flex-wrap">
+                      <span className={`px-2 py-0.5 text-xs font-bold uppercase tracking-wider border ${isRoutine ? "border-[#10B981]/40 bg-[#10B981]/10 text-[#10B981]" : "border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B]"}`} data-testid={`req-kind-${r.id}`}>
+                        {r.kind || "repair"}
+                      </span>
                       <h4 className="font-display text-xl font-bold tracking-tight">{r.title}</h4>
                       <span className={`px-2 py-0.5 text-xs font-bold uppercase tracking-wider border ${STATUS_STYLES[r.status] || ""}`} data-testid={`req-status-${r.id}`}>
                         {r.status}
                       </span>
-                      <span className={`text-xs font-bold uppercase tracking-wider ${u.color}`}>· {u.label}</span>
                     </div>
                     <div className="text-[#A3A3A3] text-sm mt-1 font-mono">
                       {veh ? <Link className="text-[#FF5A1F] hover:underline" to={`/vehicles/${veh.id}`}>{veh.number}</Link> : "—"}
                       {" · "}by {r.user_name} · {r.created_at?.slice(0, 10)}
                     </div>
-                    <p className="mt-3 text-white text-sm">{r.description}</p>
-                    {r.reason && <p className="mt-1 text-[#A3A3A3] text-xs">Reason: {r.reason}</p>}
+                    {!isRoutine && r.reason && (
+                      <p className="mt-3 text-white text-sm"><span className="text-[#737373]">Reason:</span> {r.reason}</p>
+                    )}
                     {r.admin_note && (
                       <p className="mt-2 text-xs border-l-2 border-[#FF5A1F] pl-2 text-[#A3A3A3]">
                         Admin note: {r.admin_note}
@@ -208,9 +180,8 @@ function RequestsPanel({ vehicles, isAdmin, user }) {
                     )}
                   </div>
                   <div className="text-right">
-                    <p className="ft-overline">EST. COST</p>
-                    <p className="ft-metric text-2xl">{INR(r.estimated_cost)}</p>
-                    {r.estimated_date && <p className="text-xs text-[#737373] mt-1">By {r.estimated_date.slice(0, 10)}</p>}
+                    <p className="ft-overline">ODOMETER</p>
+                    <p className="ft-metric text-2xl">{r.odometer ? `${Number(r.odometer).toLocaleString()} km` : "—"}</p>
                   </div>
                 </div>
                 <div className="flex items-center justify-end gap-2 mt-4 pt-4 border-t border-[#262626] flex-wrap">
@@ -246,40 +217,60 @@ function RequestsPanel({ vehicles, isAdmin, user }) {
 
 function NewRequestForm({ vehicles, onSaved }) {
   const [form, setForm] = useState({
+    kind: "routine",
     vehicle_id: vehicles[0]?.id || "",
-    title: "",
-    description: "",
+    odometer: "",
     reason: "",
-    estimated_cost: "",
-    estimated_date: "",
-    urgency: "normal",
   });
   const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState("");
 
   const submit = async (e) => {
     e.preventDefault();
-    if (!form.vehicle_id) return toast.error("Select a vehicle");
+    setErr("");
+    if (!form.vehicle_id) return setErr("Select a vehicle");
+    if (!form.odometer) return setErr("Enter the odometer reading");
+    if (form.kind === "repair" && !form.reason.trim()) return setErr("Reason for repair is required");
     setSaving(true);
     try {
       await api.post("/service-requests", {
-        ...form,
-        estimated_cost: Number(form.estimated_cost),
-        estimated_date: form.estimated_date || null,
-        reason: form.reason || null,
+        kind: form.kind,
+        vehicle_id: form.vehicle_id,
+        odometer: Number(form.odometer),
+        reason: form.kind === "repair" ? form.reason.trim() : null,
       });
       toast.success("Request submitted — awaiting admin approval");
       onSaved();
-    } catch (e2) { toast.error(formatApiError(e2)); } finally { setSaving(false); }
+    } catch (e2) {
+      const msg = formatApiError(e2);
+      setErr(msg);
+      toast.error(msg);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
     <form onSubmit={submit} className="ft-card p-6 space-y-4" data-testid="new-request-form">
       <p className="ft-overline">RAISE SERVICE REQUEST</p>
+
+      <div>
+        <label className="ft-overline block mb-2">Type</label>
+        <select
+          value={form.kind}
+          onChange={(e) => setForm({ ...form, kind: e.target.value })}
+          className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F]"
+          data-testid="req-kind"
+        >
+          <option value="routine">Routine Service</option>
+          <option value="repair">Repair</option>
+        </select>
+      </div>
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div>
           <label className="ft-overline block mb-2">Vehicle</label>
           <select
-            required
             value={form.vehicle_id}
             onChange={(e) => setForm({ ...form, vehicle_id: e.target.value })}
             className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F]"
@@ -291,41 +282,45 @@ function NewRequestForm({ vehicles, onSaved }) {
           </select>
         </div>
         <div>
-          <label className="ft-overline block mb-2">Urgency</label>
-          <select
-            value={form.urgency}
-            onChange={(e) => setForm({ ...form, urgency: e.target.value })}
+          <label className="ft-overline block mb-2">Odometer (km)</label>
+          <input
+            type="number"
+            step="0.01"
+            value={form.odometer}
+            onChange={(e) => setForm({ ...form, odometer: e.target.value })}
+            placeholder="e.g. 26000"
+            className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white text-xl focus:outline-none focus:border-[#FF5A1F]"
+            data-testid="req-odometer"
+          />
+        </div>
+      </div>
+
+      {form.kind === "repair" && (
+        <div>
+          <label className="ft-overline block mb-2">Reason for Repair</label>
+          <textarea
+            rows={3}
+            value={form.reason}
+            onChange={(e) => setForm({ ...form, reason: e.target.value })}
+            placeholder="e.g. Squeaking noise while braking"
             className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F]"
-            data-testid="req-urgency"
-          >
-            <option value="low">low</option>
-            <option value="normal">normal</option>
-            <option value="high">high</option>
-          </select>
+            data-testid="req-reason"
+          />
         </div>
-      </div>
-      <div>
-        <label className="ft-overline block mb-2">Title</label>
-        <input required value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="e.g. Front brake pad replacement" className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F]" data-testid="req-title" />
-      </div>
-      <div>
-        <label className="ft-overline block mb-2">Description</label>
-        <textarea required rows={3} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="What needs to be done?" className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F]" data-testid="req-description" />
-      </div>
-      <div>
-        <label className="ft-overline block mb-2">Reason (optional)</label>
-        <input value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} placeholder="Why now?" className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F]" data-testid="req-reason" />
-      </div>
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div>
-          <label className="ft-overline block mb-2">Rough Estimate (₹)</label>
-          <input required type="number" step="0.01" value={form.estimated_cost} onChange={(e) => setForm({ ...form, estimated_cost: e.target.value })} className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F]" data-testid="req-cost" />
+      )}
+
+      {err && (
+        <div className="text-[#EF4444] text-sm border border-[#EF4444]/30 bg-[#EF4444]/10 p-3" data-testid="req-error">
+          {err}
         </div>
-        <div>
-          <label className="ft-overline block mb-2">Estimated Repair Date</label>
-          <input type="date" value={form.estimated_date} onChange={(e) => setForm({ ...form, estimated_date: e.target.value })} className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F]" data-testid="req-date" />
-        </div>
-      </div>
+      )}
+
+      <p className="text-xs text-[#737373]">
+        {form.kind === "routine"
+          ? "Routine service — vehicle + odometer only. Admin will approve."
+          : "Repair — vehicle, odometer and reason. Admin will approve."}
+      </p>
+
       <div className="flex justify-end">
         <button type="submit" disabled={saving} className="bg-[#FF5A1F] text-black px-6 py-3 font-bold inline-flex items-center gap-2 hover:bg-[#E04F1A] transition-colors disabled:opacity-60" data-testid="req-submit">
           {saving ? <Loader2 size={16} className="animate-spin" /> : <ChevronRight size={16} />} Submit for approval

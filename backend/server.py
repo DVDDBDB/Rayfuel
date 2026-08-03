@@ -892,11 +892,13 @@ def _to_str(v):
 # ---------- Service Requests ----------
 class ServiceRequestIn(BaseModel):
     vehicle_id: str
-    title: str
-    description: str
+    kind: Literal["routine", "repair"] = "repair"
+    odometer: float
     reason: Optional[str] = None
-    estimated_cost: float
-    estimated_date: Optional[str] = None  # YYYY-MM-DD or ISO datetime
+    title: Optional[str] = None
+    description: Optional[str] = None
+    estimated_cost: Optional[float] = 0
+    estimated_date: Optional[str] = None
     urgency: Literal["low", "normal", "high"] = "normal"
 
 
@@ -924,7 +926,18 @@ async def _push_notification(user_id: str, kind: str, title: str, body: str, lin
 async def create_service_request(data: ServiceRequestIn, user: dict = Depends(get_current_user)):
     if not await db.vehicles.find_one({"id": data.vehicle_id}):
         raise HTTPException(400, "Vehicle not found")
+    if data.kind == "repair" and not (data.reason and data.reason.strip()):
+        raise HTTPException(400, "Reason for repair is required")
     doc = data.model_dump()
+    # Sensible defaults so downstream logic keeps working
+    if data.kind == "routine":
+        doc["title"] = doc.get("title") or "Routine service"
+        doc["description"] = doc.get("description") or "Routine service"
+    else:
+        r = (data.reason or "").strip()
+        doc["title"] = doc.get("title") or (r[:80] if r else "Repair")
+        doc["description"] = doc.get("description") or r or "Repair"
+    doc["estimated_cost"] = float(doc.get("estimated_cost") or 0)
     doc["id"] = str(uuid.uuid4())
     doc["user_id"] = user["id"]
     doc["user_name"] = user.get("name") or user.get("email")
@@ -934,13 +947,13 @@ async def create_service_request(data: ServiceRequestIn, user: dict = Depends(ge
     doc["decided_by"] = None
     doc["admin_note"] = None
     await db.service_requests.insert_one(doc)
-    # notify admins
     async for admin in db.users.find({"role": "admin"}, {"_id": 0, "id": 1}):
+        cost_note = f" (~₹{int(doc['estimated_cost'])})" if doc["estimated_cost"] else ""
         await _push_notification(
             admin["id"],
             "service_request",
-            "New service request",
-            f"{doc['user_name']} requested service for {doc['title']} (~₹{int(data.estimated_cost)})",
+            f"New {data.kind} request",
+            f"{doc['user_name']} requested {data.kind} for {doc['title']}{cost_note} @ {int(data.odometer)} km",
             f"/service?req={doc['id']}",
         )
     doc.pop("_id", None)
@@ -1341,9 +1354,19 @@ async def service_reminders(user: dict = Depends(get_current_user)):
     out = []
     for v in vehicles:
         last_fuel = await db.refuels.find_one({"vehicle_id": v["id"]}, sort=[("refuelled_at", -1)])
-        last_routine = await db.service_logs.find_one(
+        # Consider either an explicit service_log OR an approved/completed routine service_request
+        last_routine_log = await db.service_logs.find_one(
             {"vehicle_id": v["id"], "kind": "routine"}, sort=[("date", -1)]
         )
+        last_routine_req = await db.service_requests.find_one(
+            {"vehicle_id": v["id"], "kind": "routine", "status": {"$in": ["approved", "completed"]}},
+            sort=[("created_at", -1)],
+        )
+        # Pick the one with the larger odometer (most recent service by mileage)
+        candidates = []
+        if last_routine_log: candidates.append({"odometer": last_routine_log.get("odometer"), "date": last_routine_log.get("date")})
+        if last_routine_req: candidates.append({"odometer": last_routine_req.get("odometer"), "date": last_routine_req.get("created_at")})
+        last_routine = max(candidates, key=lambda c: c.get("odometer") or 0) if candidates else None
         interval_km = v.get("service_interval_km") or 10000
         interval_months = v.get("service_interval_months") or 6
         current_odo = (last_fuel or {}).get("odometer") or v.get("initial_odometer") or 0
@@ -1401,6 +1424,11 @@ async def vehicle_timeline(
     refuels = await db.refuels.find(refuels_q, {"_id": 0}).to_list(5000)
     logs = await db.service_logs.find(logs_q, {"_id": 0}).to_list(5000)
     bills = await db.service_bills.find(bills_q, {"_id": 0}).to_list(5000)
+    # Include approved/completed service_requests as timeline events (new-style logs)
+    req_q = {"vehicle_id": vehicle_id, "status": {"$in": ["approved", "completed"]}}
+    if range_q:
+        req_q["created_at"] = range_q
+    reqs = await db.service_requests.find(req_q, {"_id": 0}).to_list(5000)
 
     events = []
     for r in refuels:
@@ -1423,6 +1451,16 @@ async def vehicle_timeline(
             "title": lg.get("title") or ("Routine service" if lg.get("kind") == "routine" else "Repair"),
             "detail": None,
             "id": lg.get("id"),
+        })
+    for r in reqs:
+        events.append({
+            "kind": r.get("kind") or "repair",
+            "date": r.get("created_at"),
+            "odometer": r.get("odometer"),
+            "amount": 0,
+            "title": r.get("title") or ("Routine service" if r.get("kind") == "routine" else "Repair"),
+            "detail": r.get("reason"),
+            "id": r.get("id"),
         })
     for b in bills:
         events.append({
@@ -1471,16 +1509,27 @@ async def vehicle_timeline(
 async def routine_analysis(vehicle_id: str, user: dict = Depends(get_current_user)):
     logs = await db.service_logs.find(
         {"vehicle_id": vehicle_id, "kind": "routine"}, {"_id": 0}
-    ).sort("odometer", 1).to_list(2000)
-    if len(logs) < 2:
-        return {"vehicle_id": vehicle_id, "count": len(logs), "avg_km_between": None, "intervals": [], "logs": logs}
+    ).to_list(2000)
+    reqs = await db.service_requests.find(
+        {"vehicle_id": vehicle_id, "kind": "routine", "status": {"$in": ["approved", "completed"]}},
+        {"_id": 0},
+    ).to_list(2000)
+    # Normalize into {odometer, date}
+    combined = []
+    for lg in logs:
+        combined.append({"odometer": lg.get("odometer") or 0, "date": lg.get("date")})
+    for r in reqs:
+        combined.append({"odometer": r.get("odometer") or 0, "date": r.get("created_at")})
+    combined.sort(key=lambda x: x["odometer"])
+    if len(combined) < 2:
+        return {"vehicle_id": vehicle_id, "count": len(combined), "avg_km_between": None, "intervals": [], "logs": combined}
     intervals = []
-    for i in range(1, len(logs)):
-        km = (logs[i]["odometer"] or 0) - (logs[i - 1]["odometer"] or 0)
+    for i in range(1, len(combined)):
+        km = combined[i]["odometer"] - combined[i - 1]["odometer"]
         if km >= 0:
-            intervals.append({"from_odo": logs[i - 1]["odometer"], "to_odo": logs[i]["odometer"], "km": round(km, 2), "date": logs[i]["date"]})
+            intervals.append({"from_odo": combined[i - 1]["odometer"], "to_odo": combined[i]["odometer"], "km": round(km, 2), "date": combined[i]["date"]})
     avg = round(sum(x["km"] for x in intervals) / len(intervals), 2) if intervals else None
-    return {"vehicle_id": vehicle_id, "count": len(logs), "avg_km_between": avg, "intervals": intervals, "logs": logs}
+    return {"vehicle_id": vehicle_id, "count": len(combined), "avg_km_between": avg, "intervals": intervals, "logs": combined}
 
 
 # ---------- Reports ----------
