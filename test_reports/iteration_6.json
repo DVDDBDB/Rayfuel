@@ -1,0 +1,39 @@
+{
+  "summary": "FuelTrack iteration 6 tested end-to-end. Backend: added 7 new pytest cases covering service-requests CRUD + approve/reject/complete lifecycle + role scoping + delete permission matrix; service-bills CRUD + receipt upload (JPEG/PNG/WEBP with 400 on text/plain) + /api/files serving service-bill photos with owner/admin/other/unauth authz + non-owner update/delete 403; /service-bills/ocr schema (real PNG generated with Pillow); /reports/vehicle-service-summary/{vehicle_id} shape; /notifications list + unread_only filter + per-id read + read-all + cross-user 404. All 7 new tests pass. Full suite: 44/44 backend tests pass. Frontend: admin login, notifications-bell in header, /service page tabs, all 5 filter chips, new-request-form submit (title/description/reason/cost/urgency=high), admin approve -> approved, req-complete -> completed, req-delete works; Bills tab shows bills-table with seeded 'Chandkheda Auto Care' row, new-bill-form (bill-take-photo/bill-choose-photo/bill-camera-input capture=environment/bill-gallery-input all present), bill created with items via bill-add-item, appears in vehicle-service-table on VehicleDetail with stat-service-amount + service-history-section, notifications-panel opens and mark-all clears badge.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "GET /api/service-bills", "issue": "No role scoping — any authenticated user (non-admin) can list every user's service bills including vehicle_id, vendor, items and total_amount. Refuels and service-requests both scope by user_id for non-admins; service-bills does not, so it leaks other drivers' spend. Recommend adding `if user['role'] != 'admin': q['user_id'] = user['id']` on line ~1077 unless intentionally shared."},
+      {"endpoint": "POST /api/service-requests/{id}/approve|reject", "issue": "Body is required (ServiceRequestUpdate). Frontend Service.jsx passes {admin_note} but curl-style empty POST would 422. Consider making the body optional with default {} so `approve` without a note works with an empty POST."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Dashboard economy chart", "issues": ["Recharts still warns 'width(-1) height(-1)' — carryover from iter 3/5, non-blocking."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/backend_test.py",
+    "/app/test_reports/pytest/pytest_results.xml",
+    "/app/test_reports/pytest/pytest_iter6.xml"
+  ],
+  "action_items": [
+    "Scope GET /api/service-bills by user_id for non-admin callers to prevent cross-user data leakage.",
+    "Make approve/reject body optional (default {}) so clients can POST without an admin_note."
+  ],
+  "critical_code_review_comments": [
+    "server.py has now grown to 1616 lines — split into routers (auth, admin, refuels, service, notifications, reports, settings).",
+    "Non-admin list_service_bills leaks all users' bills — inconsistent with refuels/service-requests scoping and violates least-privilege.",
+    "_push_notification is a raw insert with no error handling; if db.notifications is temporarily unavailable, the parent request (approve/reject/create) will 500 even though the state change was already persisted. Wrap in try/except and log."
+  ],
+  "updated_files": ["/app/backend/tests/backend_test.py"],
+  "success_rate": {"backend": "100% (44/44)", "frontend": "100% (all iter-6 target flows)"},
+  "seed_data_creation": "All test data prefixed TEST_* and cleaned up in-test (users, vehicles, service_requests, service_bills). Frontend flow also cleaned up its created bill; the approve->complete->delete request flow was fully self-cleaning. Seeded 'Chandkheda Auto Care' bill from prior smoke test was observed intact.",
+  "should_call_test_agent_after_fix": false,
+  "should_main_agent_self_test": true,
+  "test_credentials": "admin@fueltrack.app / admin123 (session-scoped fixture creates transient TEST_reg_* active user for cross-role tests)",
+  "context_for_next_testing_agent": "Iter 6 fully green. New pytest classes: TestIter6ServiceRequests (create+role scoping+admin notification, approve+reject+400 on non-pending, complete owner/admin/state guard, delete permission matrix), TestIter6ServiceBills (bill CRUD + receipt upload + summary + /api/files authz including cross-user 403, unauth 401, admin 200; text/plain rejected 400; ocr endpoint schema check), TestIter6Notifications (list, unread_only=true, mark one, cross-user read 404, read-all, unauth 401). Backend endpoints verified: POST/GET/PUT/DELETE /service-requests, POST /service-requests/{id}/approve|reject|complete, POST/GET/PUT/DELETE /service-bills, POST /service-bills/{id}/receipt, POST /service-bills/ocr (Gemini 3 Flash returned schema-compliant nulls on synthetic PNG), GET /reports/vehicle-service-summary/{id}, GET/POST/POST /notifications. Frontend testids validated: notifications-bell/badge/panel/mark-all, service-tab-requests/bills, all req-filter-* chips, new-request-toggle, req-vehicle/title/description/reason/cost/date/urgency/submit, req-approve/reject/complete/delete/status/card-{id}, new-bill-toggle, bill-take-photo/choose-photo/camera-input (capture=environment confirmed)/gallery-input/preview/scan/clear, bill-vehicle/date/total/vendor/remarks/add-item/submit, bill-row-{id}/delete-{id}, bills-table, stat-service-amount, service-history-section, vehicle-service-table. Only two minor issues to flag: (1) service-bills GET leaks across users, (2) approve/reject require JSON body.",
+  "rca_of_the_issue": "Service-bills leak: list_service_bills (server.py:1073-1081) builds query only from vehicle_id — it never filters by user_id even when user['role'] != 'admin'. Contrast with list_service_requests (server.py:951-953) which correctly scopes. Fix: mirror the admin check. Approve/reject body: ServiceRequestUpdate has admin_note: Optional[str]=None but FastAPI treats an unspecified body as required unless the field defaults to a factory or the parameter uses `= Body(default_factory=...)`. Simplest fix: `data: ServiceRequestUpdate = Body(default_factory=ServiceRequestUpdate)`."
+}

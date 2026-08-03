@@ -767,14 +767,21 @@ async def get_file(
     user = await get_user_from_token(token) if token else None
     if not user:
         raise HTTPException(401, "Not authenticated")
-    # Ensure the requested path is referenced by an existing refuel
+    # Ensure the requested path is referenced by an existing refuel or service bill
     ref = await db.refuels.find_one({"receipt_path": path})
+    ref_type = None
+    if ref:
+        ref_type = ref.get("receipt_type")
+    else:
+        ref = await db.service_bills.find_one({"bill_path": path})
+        if ref:
+            ref_type = ref.get("bill_type")
     if not ref:
         raise HTTPException(404, "File not found")
     if user["role"] != "admin" and ref.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
     content, content_type = get_object(path)
-    return Response(content=content, media_type=ref.get("receipt_type") or content_type)
+    return Response(content=content, media_type=ref_type or content_type)
 
 
 # ---------- OCR ----------
@@ -878,6 +885,359 @@ def _to_str(v):
         return None
     s = str(v).strip()
     return s or None
+
+
+# ---------- Service Requests ----------
+class ServiceRequestIn(BaseModel):
+    vehicle_id: str
+    title: str
+    description: str
+    reason: Optional[str] = None
+    estimated_cost: float
+    estimated_date: Optional[str] = None  # YYYY-MM-DD or ISO datetime
+    urgency: Literal["low", "normal", "high"] = "normal"
+
+
+class ServiceRequestUpdate(BaseModel):
+    admin_note: Optional[str] = None
+
+
+async def _push_notification(user_id: str, kind: str, title: str, body: str, link: Optional[str] = None):
+    await db.notifications.insert_one({
+        "id": str(uuid.uuid4()),
+        "user_id": user_id,
+        "kind": kind,
+        "title": title,
+        "body": body,
+        "link": link,
+        "read": False,
+        "created_at": iso(now_utc()),
+    })
+
+
+@api.post("/service-requests")
+async def create_service_request(data: ServiceRequestIn, user: dict = Depends(get_current_user)):
+    if not await db.vehicles.find_one({"id": data.vehicle_id}):
+        raise HTTPException(400, "Vehicle not found")
+    doc = data.model_dump()
+    doc["id"] = str(uuid.uuid4())
+    doc["user_id"] = user["id"]
+    doc["user_name"] = user.get("name") or user.get("email")
+    doc["status"] = "pending"
+    doc["created_at"] = iso(now_utc())
+    doc["decided_at"] = None
+    doc["decided_by"] = None
+    doc["admin_note"] = None
+    await db.service_requests.insert_one(doc)
+    # notify admins
+    async for admin in db.users.find({"role": "admin"}, {"_id": 0, "id": 1}):
+        await _push_notification(
+            admin["id"],
+            "service_request",
+            "New service request",
+            f"{doc['user_name']} requested service for {doc['title']} (~₹{int(data.estimated_cost)})",
+            f"/service?req={doc['id']}",
+        )
+    doc.pop("_id", None)
+    return doc
+
+
+@api.get("/service-requests")
+async def list_service_requests(
+    vehicle_id: Optional[str] = None,
+    status: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
+    q: dict = {}
+    if user["role"] != "admin":
+        q["user_id"] = user["id"]
+    if vehicle_id:
+        q["vehicle_id"] = vehicle_id
+    if status:
+        q["status"] = status
+    docs = await db.service_requests.find(q, {"_id": 0}).sort("created_at", -1).to_list(1000)
+    return docs
+
+
+@api.post("/service-requests/{rid}/approve")
+async def approve_service_request(rid: str, data: ServiceRequestUpdate, admin: dict = Depends(require_admin)):
+    doc = await db.service_requests.find_one({"id": rid})
+    if not doc:
+        raise HTTPException(404, "Service request not found")
+    if doc.get("status") != "pending":
+        raise HTTPException(400, "Only pending requests can be approved")
+    await db.service_requests.update_one(
+        {"id": rid},
+        {"$set": {"status": "approved", "decided_at": iso(now_utc()), "decided_by": admin["id"], "admin_note": data.admin_note}},
+    )
+    await _push_notification(
+        doc["user_id"],
+        "service_approved",
+        "Service request approved",
+        f"Your request '{doc['title']}' was approved. Proceed with the service.",
+        "/service",
+    )
+    return {"ok": True}
+
+
+@api.post("/service-requests/{rid}/reject")
+async def reject_service_request(rid: str, data: ServiceRequestUpdate, admin: dict = Depends(require_admin)):
+    doc = await db.service_requests.find_one({"id": rid})
+    if not doc:
+        raise HTTPException(404, "Service request not found")
+    if doc.get("status") != "pending":
+        raise HTTPException(400, "Only pending requests can be rejected")
+    await db.service_requests.update_one(
+        {"id": rid},
+        {"$set": {"status": "rejected", "decided_at": iso(now_utc()), "decided_by": admin["id"], "admin_note": data.admin_note}},
+    )
+    await _push_notification(
+        doc["user_id"],
+        "service_rejected",
+        "Service request rejected",
+        f"Your request '{doc['title']}' was rejected."
+        + (f" Note: {data.admin_note}" if data.admin_note else ""),
+        "/service",
+    )
+    return {"ok": True}
+
+
+@api.post("/service-requests/{rid}/complete")
+async def complete_service_request(rid: str, user: dict = Depends(get_current_user)):
+    doc = await db.service_requests.find_one({"id": rid})
+    if not doc:
+        raise HTTPException(404, "Not found")
+    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+        raise HTTPException(403, "Not allowed")
+    if doc.get("status") != "approved":
+        raise HTTPException(400, "Only approved requests can be marked completed")
+    await db.service_requests.update_one({"id": rid}, {"$set": {"status": "completed", "completed_at": iso(now_utc())}})
+    return {"ok": True}
+
+
+@api.delete("/service-requests/{rid}")
+async def delete_service_request(rid: str, user: dict = Depends(get_current_user)):
+    doc = await db.service_requests.find_one({"id": rid})
+    if not doc:
+        raise HTTPException(404, "Not found")
+    if user["role"] != "admin" and (doc.get("user_id") != user["id"] or doc.get("status") != "pending"):
+        raise HTTPException(403, "Not allowed")
+    await db.service_requests.delete_one({"id": rid})
+    return {"ok": True}
+
+
+# ---------- Service Bills ----------
+class ServiceBillItem(BaseModel):
+    description: str
+    cost: float
+
+
+class ServiceBillIn(BaseModel):
+    vehicle_id: str
+    date: str  # YYYY-MM-DD or ISO datetime
+    total_amount: float
+    remarks: Optional[str] = None
+    vendor: Optional[str] = None
+    items: Optional[List[ServiceBillItem]] = None
+    service_request_id: Optional[str] = None
+
+
+class ServiceBillPatch(BaseModel):
+    vehicle_id: Optional[str] = None
+    date: Optional[str] = None
+    total_amount: Optional[float] = None
+    remarks: Optional[str] = None
+    vendor: Optional[str] = None
+    items: Optional[List[ServiceBillItem]] = None
+    service_request_id: Optional[str] = None
+
+
+@api.post("/service-bills")
+async def create_service_bill(data: ServiceBillIn, user: dict = Depends(get_current_user)):
+    if not await db.vehicles.find_one({"id": data.vehicle_id}):
+        raise HTTPException(400, "Vehicle not found")
+    doc = data.model_dump()
+    doc["id"] = str(uuid.uuid4())
+    doc["user_id"] = user["id"]
+    doc["created_at"] = iso(now_utc())
+    doc["bill_path"] = None
+    doc["bill_type"] = None
+    if doc.get("items"):
+        doc["items"] = [dict(i) for i in doc["items"]]
+    await db.service_bills.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+@api.get("/service-bills")
+async def list_service_bills(
+    vehicle_id: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
+    q: dict = {}
+    if vehicle_id:
+        q["vehicle_id"] = vehicle_id
+    docs = await db.service_bills.find(q, {"_id": 0}).sort("date", -1).to_list(1000)
+    return docs
+
+
+@api.put("/service-bills/{bid}")
+async def update_service_bill(bid: str, data: ServiceBillPatch, user: dict = Depends(get_current_user)):
+    doc = await db.service_bills.find_one({"id": bid})
+    if not doc:
+        raise HTTPException(404, "Bill not found")
+    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+        raise HTTPException(403, "Not allowed")
+    patch = {k: v for k, v in data.model_dump().items() if v is not None}
+    if "items" in patch and patch["items"] is not None:
+        patch["items"] = [dict(i) for i in patch["items"]]
+    if patch.get("vehicle_id") and not await db.vehicles.find_one({"id": patch["vehicle_id"]}):
+        raise HTTPException(400, "Vehicle not found")
+    await db.service_bills.update_one({"id": bid}, {"$set": patch})
+    doc = await db.service_bills.find_one({"id": bid}, {"_id": 0})
+    return doc
+
+
+@api.delete("/service-bills/{bid}")
+async def delete_service_bill(bid: str, user: dict = Depends(get_current_user)):
+    doc = await db.service_bills.find_one({"id": bid})
+    if not doc:
+        raise HTTPException(404, "Bill not found")
+    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+        raise HTTPException(403, "Not allowed")
+    await db.service_bills.delete_one({"id": bid})
+    return {"ok": True}
+
+
+@api.post("/service-bills/{bid}/receipt")
+async def upload_service_bill_image(bid: str, file: UploadFile = File(...), user: dict = Depends(get_current_user)):
+    doc = await db.service_bills.find_one({"id": bid})
+    if not doc:
+        raise HTTPException(404, "Bill not found")
+    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+        raise HTTPException(403, "Not allowed")
+    ct = (file.content_type or "").lower()
+    if ct not in _ALLOWED_MIME:
+        raise HTTPException(400, "Only JPEG, PNG or WEBP images are allowed")
+    data = await file.read()
+    if len(data) > 8 * 1024 * 1024:
+        raise HTTPException(400, "File too large (max 8MB)")
+    ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[ct]
+    path = f"{APP_NAME}/service-bills/{doc.get('user_id') or 'unknown'}/{uuid.uuid4()}.{ext}"
+    result = put_object(path, data, ct)
+    stored = result.get("path", path)
+    await db.service_bills.update_one({"id": bid}, {"$set": {"bill_path": stored, "bill_type": ct}})
+    return {"ok": True, "bill_path": stored}
+
+
+class BillOcrOut(BaseModel):
+    vehicle_number: Optional[str] = None
+    date: Optional[str] = None
+    total_amount: Optional[float] = None
+    vendor: Optional[str] = None
+    items: List[dict] = []
+    remarks: Optional[str] = None
+    raw: Optional[str] = None
+
+
+@api.post("/service-bills/ocr", response_model=BillOcrOut)
+async def ocr_service_bill(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
+    from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(400, "Empty file")
+    b64 = base64.b64encode(raw_bytes).decode("utf-8")
+
+    system = (
+        "You are an OCR assistant for vehicle service/repair bills from Indian garages. "
+        "Return ONLY a JSON object with these keys (use null if unknown): "
+        "vehicle_number (Indian plate like GJ01AB1234, string), "
+        "date (YYYY-MM-DD, string), "
+        "total_amount (grand total INR, number, no currency or commas), "
+        "vendor (garage/service center name, string), "
+        "items (array of {description: string, cost: number}), "
+        "remarks (any short summary/note if useful). "
+        "Do not include currency symbols or units. No commentary."
+    )
+    llm_key = os.environ.get("EMERGENT_LLM_KEY", "")
+    chat = LlmChat(
+        api_key=llm_key,
+        session_id=f"bill-ocr-{uuid.uuid4()}",
+        system_message=system,
+    ).with_model("gemini", "gemini-3-flash-preview")
+
+    img = ImageContent(image_base64=b64)
+    msg = UserMessage(
+        text="Extract the required fields from this vehicle service/repair bill image.",
+        file_contents=[img],
+    )
+    try:
+        reply = await chat.send_message(msg)
+    except Exception as e:
+        logger.exception("Service-bill OCR failed")
+        raise HTTPException(502, f"OCR failed: {e}")
+
+    text = reply if isinstance(reply, str) else str(reply)
+    parsed = _extract_json_block(text) or {}
+    items_in = parsed.get("items") or []
+    items = []
+    if isinstance(items_in, list):
+        for it in items_in:
+            if not isinstance(it, dict):
+                continue
+            desc = _to_str(it.get("description")) or _to_str(it.get("item")) or ""
+            cost = _to_float(it.get("cost"))
+            if desc:
+                items.append({"description": desc, "cost": cost or 0.0})
+    return BillOcrOut(
+        vehicle_number=_to_str(parsed.get("vehicle_number")),
+        date=_to_str(parsed.get("date")),
+        total_amount=_to_float(parsed.get("total_amount")),
+        vendor=_to_str(parsed.get("vendor")),
+        items=items,
+        remarks=_to_str(parsed.get("remarks")),
+        raw=text[:2000],
+    )
+
+
+@api.get("/reports/vehicle-service-summary/{vehicle_id}")
+async def vehicle_service_summary(vehicle_id: str, user: dict = Depends(get_current_user)):
+    bills = await db.service_bills.find({"vehicle_id": vehicle_id}, {"_id": 0}).to_list(5000)
+    reqs = await db.service_requests.find({"vehicle_id": vehicle_id}, {"_id": 0}).to_list(5000)
+    total = sum((b.get("total_amount", 0) or 0) for b in bills)
+    return {
+        "vehicle_id": vehicle_id,
+        "bill_count": len(bills),
+        "total_service_amount": round(total, 2),
+        "request_count": len(reqs),
+        "pending_requests": len([r for r in reqs if r.get("status") == "pending"]),
+        "approved_requests": len([r for r in reqs if r.get("status") == "approved"]),
+    }
+
+
+# ---------- Notifications ----------
+@api.get("/notifications")
+async def list_notifications(unread_only: bool = False, user: dict = Depends(get_current_user)):
+    q: dict = {"user_id": user["id"]}
+    if unread_only:
+        q["read"] = False
+    docs = await db.notifications.find(q, {"_id": 0}).sort("created_at", -1).limit(100).to_list(100)
+    return docs
+
+
+@api.post("/notifications/{nid}/read")
+async def read_notification(nid: str, user: dict = Depends(get_current_user)):
+    r = await db.notifications.update_one({"id": nid, "user_id": user["id"]}, {"$set": {"read": True}})
+    if r.matched_count == 0:
+        raise HTTPException(404, "Notification not found")
+    return {"ok": True}
+
+
+@api.post("/notifications/read-all")
+async def read_all_notifications(user: dict = Depends(get_current_user)):
+    await db.notifications.update_many({"user_id": user["id"], "read": False}, {"$set": {"read": True}})
+    return {"ok": True}
 
 
 # ---------- Reports ----------
@@ -1180,6 +1540,13 @@ async def on_start():
     await db.password_resets.create_index("id", unique=True)
     await db.password_resets.create_index("email")
     await db.settings.create_index("key", unique=True)
+    await db.service_requests.create_index("id", unique=True)
+    await db.service_requests.create_index([("vehicle_id", 1), ("created_at", -1)])
+    await db.service_requests.create_index([("user_id", 1), ("created_at", -1)])
+    await db.service_bills.create_index("id", unique=True)
+    await db.service_bills.create_index([("vehicle_id", 1), ("date", -1)])
+    await db.notifications.create_index("id", unique=True)
+    await db.notifications.create_index([("user_id", 1), ("read", 1), ("created_at", -1)])
     # seed default fuel prices
     if not await db.settings.find_one({"key": "fuel_prices"}):
         await db.settings.insert_one({

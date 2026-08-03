@@ -5,7 +5,7 @@ import { downloadCsv } from "@/lib/csv";
 import {
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend,
 } from "recharts";
-import { ArrowLeft, Download, Fuel, Gauge, TrendingUp, Trash2, Plus, Car } from "lucide-react";
+import { ArrowLeft, Download, Fuel, Gauge, TrendingUp, Trash2, Plus, Car, Wrench } from "lucide-react";
 import { toast } from "sonner";
 import ReceiptViewer, { ReceiptEmpty } from "@/components/ReceiptViewer";
 
@@ -17,15 +17,19 @@ export default function VehicleDetail() {
   const [vehicle, setVehicle] = useState(null);
   const [refuels, setRefuels] = useState([]);
   const [trend, setTrend] = useState([]);
+  const [serviceSummary, setServiceSummary] = useState(null);
+  const [serviceBills, setServiceBills] = useState([]);
   const [loading, setLoading] = useState(true);
 
   const load = async () => {
     setLoading(true);
     try {
-      const [vs, rs, ts] = await Promise.all([
+      const [vs, rs, ts, ss, sb] = await Promise.all([
         api.get("/vehicles"),
         api.get("/refuels", { params: { vehicle_id: id, limit: 1000 } }),
         api.get(`/reports/economy/${id}`),
+        api.get(`/reports/vehicle-service-summary/${id}`),
+        api.get("/service-bills", { params: { vehicle_id: id } }),
       ]);
       const v = vs.data.find((x) => x.id === id);
       if (!v) {
@@ -36,6 +40,8 @@ export default function VehicleDetail() {
       setVehicle(v);
       setRefuels(rs.data);
       setTrend(ts.data.trend || []);
+      setServiceSummary(ss.data);
+      setServiceBills(sb.data);
     } catch (e) {
       toast.error(formatApiError(e));
     } finally {
@@ -164,12 +170,13 @@ export default function VehicleDetail() {
       </div>
 
       {/* Stat grid */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-4 sm:gap-6">
+      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 sm:gap-6">
         <Stat label="TOTAL SPENT" value={INR(stats.total_amount)} icon={<Fuel size={14} />} testid="stat-total-spent" />
         <Stat label="LITRES" value={`${stats.total_litres.toFixed(1)} L`} icon={<Gauge size={14} />} testid="stat-total-litres" />
         <Stat label="KM DRIVEN" value={`${Math.round(stats.total_km).toLocaleString()} km`} icon={<TrendingUp size={14} />} testid="stat-total-km" />
         <Stat label="AVG MILEAGE" value={stats.avg_mileage ? `${stats.avg_mileage} km/l` : "—"} icon={<Gauge size={14} />} testid="stat-avg-mileage" accent />
         <Stat label="COST / KM" value={stats.cost_per_km ? `₹${stats.cost_per_km}` : "—"} icon={<Fuel size={14} />} testid="stat-cost-per-km" />
+        <Stat label="SERVICE & REPAIR" value={INR(serviceSummary?.total_service_amount)} icon={<Wrench size={14} />} testid="stat-service-amount" />
       </div>
 
       {/* Trend chart */}
@@ -246,6 +253,56 @@ export default function VehicleDetail() {
                       <Trash2 size={14} />
                     </button>
                   </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {/* Service history */}
+      <div className="ft-card p-0 overflow-auto" data-testid="service-history-section">
+        <div className="p-6 pb-3 flex items-center justify-between gap-4 flex-wrap">
+          <div>
+            <p className="ft-overline flex items-center gap-2"><Wrench size={12} className="text-[#FF5A1F]" /> SERVICE & REPAIR</p>
+            <h3 className="font-display text-2xl font-bold tracking-tight mt-1">
+              {serviceBills.length} bill{serviceBills.length === 1 ? "" : "s"} · {INR(serviceSummary?.total_service_amount)}
+            </h3>
+          </div>
+          <a href="/service" className="border border-[#262626] px-4 py-2 hover:border-[#FF5A1F] hover:bg-[#1A1A1A] transition-colors text-sm inline-flex items-center gap-2">
+            <Wrench size={14} /> Manage
+          </a>
+        </div>
+        {serviceBills.length === 0 ? (
+          <div className="p-8 text-center text-[#A3A3A3]">
+            No service bills yet. Add them from the <a href="/service" className="text-[#FF5A1F] hover:underline">Service page</a>.
+          </div>
+        ) : (
+          <table className="w-full" data-testid="vehicle-service-table">
+            <thead>
+              <tr>
+                {["Date", "Vendor", "Items", "Total", "Bill", "Remarks"].map((h) => (
+                  <th key={h} className="text-left py-4 px-3 text-xs uppercase tracking-wider font-bold text-[#737373] border-b border-[#262626]">{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="font-mono text-sm">
+              {serviceBills.map((b) => (
+                <tr key={b.id} className="border-b border-[#262626] hover:bg-[#1A1A1A] transition-colors">
+                  <td className="py-3 px-3 text-[#A3A3A3]">{(b.date || "").slice(0, 10)}</td>
+                  <td className="py-3 px-3">{b.vendor || "—"}</td>
+                  <td className="py-3 px-3 text-[#A3A3A3]">
+                    {b.items?.length ? (
+                      <details><summary className="cursor-pointer">{b.items.length} items</summary>
+                        <ul className="pl-4 pt-1 text-xs">
+                          {b.items.map((it, i) => (<li key={i} className="text-[#A3A3A3]">{it.description} — ₹{it.cost}</li>))}
+                        </ul>
+                      </details>
+                    ) : "—"}
+                  </td>
+                  <td className="py-3 px-3 text-white font-bold">{INR(b.total_amount)}</td>
+                  <td className="py-3 px-3">{b.bill_path ? <ReceiptViewer path={b.bill_path} /> : <ReceiptEmpty />}</td>
+                  <td className="py-3 px-3 text-[#A3A3A3] max-w-xs truncate">{b.remarks || "—"}</td>
                 </tr>
               ))}
             </tbody>

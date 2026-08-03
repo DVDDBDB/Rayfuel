@@ -703,3 +703,329 @@ class TestIter5WeeklyRecap:
         # litres_used should exclude the prior (only the recent 25 counted)
         assert pv["litres"] == 25
         requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+
+# ---------- Iteration 6: Service Requests ----------
+class TestIter6ServiceRequests:
+    @classmethod
+    def _mk_vehicle(cls, tok):
+        return requests.post(f"{API}/vehicles", headers=_hdr(tok),
+                             json={"number": f"SR-{uuid.uuid4().hex[:6].upper()}", "name": "SRCar",
+                                   "fuel_type": "Petrol", "initial_odometer": 0}).json()["id"]
+
+    def test_create_and_list_and_role_scoping(self, admin_token, user_token, admin_user):
+        vid = self._mk_vehicle(admin_token)
+        # user creates
+        payload = {"vehicle_id": vid, "title": "Brake pads", "description": "Front left grinding",
+                   "reason": "safety", "estimated_cost": 3500, "estimated_date": "2026-08-10",
+                   "urgency": "high"}
+        r = requests.post(f"{API}/service-requests", headers=_hdr(user_token), json=payload)
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert d["id"] and d["status"] == "pending"
+        assert d["user_id"] and d["urgency"] == "high"
+        rid = d["id"]
+
+        # admin sees it (all)
+        all_admin = requests.get(f"{API}/service-requests", headers=_hdr(admin_token)).json()
+        assert any(x["id"] == rid for x in all_admin)
+
+        # non-admin only sees own
+        own = requests.get(f"{API}/service-requests", headers=_hdr(user_token)).json()
+        assert all(x["user_id"] == d["user_id"] for x in own)
+        assert any(x["id"] == rid for x in own)
+
+        # filter by vehicle_id
+        by_v = requests.get(f"{API}/service-requests", headers=_hdr(admin_token),
+                            params={"vehicle_id": vid}).json()
+        assert all(x["vehicle_id"] == vid for x in by_v)
+        # filter by status
+        by_s = requests.get(f"{API}/service-requests", headers=_hdr(admin_token),
+                            params={"status": "pending", "vehicle_id": vid}).json()
+        assert all(x["status"] == "pending" for x in by_s)
+
+        # admin got notified for the new request
+        adm_notifs = requests.get(f"{API}/notifications", headers=_hdr(admin_token),
+                                  params={"unread_only": "true"}).json()
+        assert any(n.get("kind") == "service_request" and rid in (n.get("link") or "") for n in adm_notifs), \
+            "admin should have received a service_request notification"
+
+        # cleanup
+        requests.delete(f"{API}/service-requests/{rid}", headers=_hdr(admin_token))
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+    def test_approve_and_reject_flow(self, admin_token, user_token):
+        vid = self._mk_vehicle(admin_token)
+        # request to approve
+        rid1 = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                             json={"vehicle_id": vid, "title": "Oil change", "description": "10k service",
+                                   "estimated_cost": 2000}).json()["id"]
+
+        # non-admin cannot approve
+        r_forbid = requests.post(f"{API}/service-requests/{rid1}/approve",
+                                 headers=_hdr(user_token), json={})
+        assert r_forbid.status_code == 403
+
+        # admin approves with note
+        r_ok = requests.post(f"{API}/service-requests/{rid1}/approve",
+                             headers=_hdr(admin_token), json={"admin_note": "Go ahead"})
+        assert r_ok.status_code == 200
+
+        # verify state
+        got = next(x for x in requests.get(f"{API}/service-requests", headers=_hdr(admin_token),
+                                           params={"vehicle_id": vid}).json() if x["id"] == rid1)
+        assert got["status"] == "approved"
+        assert got["decided_at"] and got["decided_by"]
+        assert got["admin_note"] == "Go ahead"
+
+        # user gets service_approved notification
+        u_notifs = requests.get(f"{API}/notifications", headers=_hdr(user_token)).json()
+        assert any(n["kind"] == "service_approved" for n in u_notifs)
+
+        # approving a non-pending -> 400
+        r_again = requests.post(f"{API}/service-requests/{rid1}/approve",
+                                headers=_hdr(admin_token), json={})
+        assert r_again.status_code == 400
+
+        # reject flow
+        rid2 = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                             json={"vehicle_id": vid, "title": "Wheel align",
+                                   "description": "pulling right", "estimated_cost": 500}).json()["id"]
+        r_rej = requests.post(f"{API}/service-requests/{rid2}/reject",
+                              headers=_hdr(admin_token), json={"admin_note": "Do it later"})
+        assert r_rej.status_code == 200
+        got2 = next(x for x in requests.get(f"{API}/service-requests", headers=_hdr(admin_token),
+                                            params={"vehicle_id": vid}).json() if x["id"] == rid2)
+        assert got2["status"] == "rejected"
+        u_notifs2 = requests.get(f"{API}/notifications", headers=_hdr(user_token)).json()
+        assert any(n["kind"] == "service_rejected" for n in u_notifs2)
+
+        # rejecting non-pending -> 400
+        r_rej_again = requests.post(f"{API}/service-requests/{rid2}/reject",
+                                    headers=_hdr(admin_token), json={})
+        assert r_rej_again.status_code == 400
+
+        # cleanup
+        for r in (rid1, rid2):
+            requests.delete(f"{API}/service-requests/{r}", headers=_hdr(admin_token))
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+    def test_complete_owner_and_admin_and_state_guard(self, admin_token, user_token):
+        vid = self._mk_vehicle(admin_token)
+        rid = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                            json={"vehicle_id": vid, "title": "T", "description": "D",
+                                  "estimated_cost": 100}).json()["id"]
+        # Cannot complete while pending
+        rc = requests.post(f"{API}/service-requests/{rid}/complete", headers=_hdr(user_token))
+        assert rc.status_code == 400
+        # approve then complete as owner
+        requests.post(f"{API}/service-requests/{rid}/approve", headers=_hdr(admin_token), json={})
+        rc2 = requests.post(f"{API}/service-requests/{rid}/complete", headers=_hdr(user_token))
+        assert rc2.status_code == 200
+        got = next(x for x in requests.get(f"{API}/service-requests", headers=_hdr(admin_token),
+                                           params={"vehicle_id": vid}).json() if x["id"] == rid)
+        assert got["status"] == "completed"
+
+        # admin can complete too — new request approved
+        rid2 = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                             json={"vehicle_id": vid, "title": "T2", "description": "D2",
+                                   "estimated_cost": 50}).json()["id"]
+        requests.post(f"{API}/service-requests/{rid2}/approve", headers=_hdr(admin_token), json={})
+        rc3 = requests.post(f"{API}/service-requests/{rid2}/complete", headers=_hdr(admin_token))
+        assert rc3.status_code == 200
+
+        requests.delete(f"{API}/service-requests/{rid}", headers=_hdr(admin_token))
+        requests.delete(f"{API}/service-requests/{rid2}", headers=_hdr(admin_token))
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+    def test_delete_permission_matrix(self, admin_token, user_token):
+        vid = self._mk_vehicle(admin_token)
+        # owner-pending: owner can delete
+        rid = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                            json={"vehicle_id": vid, "title": "X", "description": "d",
+                                  "estimated_cost": 10}).json()["id"]
+        assert requests.delete(f"{API}/service-requests/{rid}", headers=_hdr(user_token)).status_code == 200
+
+        # owner-approved: owner cannot delete (only admin)
+        rid2 = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                             json={"vehicle_id": vid, "title": "Y", "description": "d",
+                                   "estimated_cost": 10}).json()["id"]
+        requests.post(f"{API}/service-requests/{rid2}/approve", headers=_hdr(admin_token), json={})
+        r_forbid = requests.delete(f"{API}/service-requests/{rid2}", headers=_hdr(user_token))
+        assert r_forbid.status_code == 403
+        # admin can
+        assert requests.delete(f"{API}/service-requests/{rid2}", headers=_hdr(admin_token)).status_code == 200
+
+        # other non-admin user 403
+        emailX = f"TEST_srx_{uuid.uuid4().hex[:6]}@example.com"
+        requests.post(f"{API}/admin/users", headers=_hdr(admin_token),
+                      json={"name": "X", "email": emailX, "password": "Passw0rd!", "role": "user"})
+        tokX = requests.post(f"{API}/auth/login", json={"email": emailX, "password": "Passw0rd!"}).json()["token"]
+        rid3 = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                             json={"vehicle_id": vid, "title": "Z", "description": "d",
+                                   "estimated_cost": 10}).json()["id"]
+        r_other = requests.delete(f"{API}/service-requests/{rid3}", headers=_hdr(tokX))
+        assert r_other.status_code == 403
+        requests.delete(f"{API}/service-requests/{rid3}", headers=_hdr(admin_token))
+
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+
+# ---------- Iteration 6: Service Bills + OCR + Vehicle Summary ----------
+class TestIter6ServiceBills:
+    def _mk_vehicle(self, tok):
+        return requests.post(f"{API}/vehicles", headers=_hdr(tok),
+                             json={"number": f"SB-{uuid.uuid4().hex[:6].upper()}", "name": "SBCar",
+                                   "fuel_type": "Petrol", "initial_odometer": 0}).json()["id"]
+
+    def test_bill_crud_and_receipt_and_summary_and_files(self, admin_token, user_token):
+        vid = self._mk_vehicle(admin_token)
+        # create bill
+        payload = {"vehicle_id": vid, "date": "2026-07-10", "total_amount": 4500,
+                   "vendor": "TEST Garage",
+                   "items": [{"description": "Brake pad", "cost": 3000},
+                             {"description": "Labour", "cost": 1500}],
+                   "remarks": "TEST_bill"}
+        r = requests.post(f"{API}/service-bills", headers=_hdr(user_token), json=payload)
+        assert r.status_code == 200, r.text
+        d = r.json()
+        bid = d["id"]
+        assert d["total_amount"] == 4500
+        assert len(d["items"]) == 2
+
+        # list filter by vehicle
+        lst = requests.get(f"{API}/service-bills", headers=_hdr(admin_token),
+                           params={"vehicle_id": vid}).json()
+        assert any(b["id"] == bid for b in lst)
+
+        # PUT update by owner
+        rp = requests.put(f"{API}/service-bills/{bid}", headers=_hdr(user_token),
+                         json={"total_amount": 4700, "remarks": "TEST_bill upd"})
+        assert rp.status_code == 200
+        assert rp.json()["total_amount"] == 4700
+
+        # non-owner non-admin cannot update
+        emailY = f"TEST_sby_{uuid.uuid4().hex[:6]}@example.com"
+        requests.post(f"{API}/admin/users", headers=_hdr(admin_token),
+                      json={"name": "Y", "email": emailY, "password": "Passw0rd!", "role": "user"})
+        tokY = requests.post(f"{API}/auth/login", json={"email": emailY, "password": "Passw0rd!"}).json()["token"]
+        r_forbid = requests.put(f"{API}/service-bills/{bid}", headers=_hdr(tokY), json={"remarks": "hax"})
+        assert r_forbid.status_code == 403
+
+        # summary
+        rs = requests.get(f"{API}/reports/vehicle-service-summary/{vid}", headers=_hdr(admin_token))
+        assert rs.status_code == 200
+        s = rs.json()
+        for k in ("total_service_amount", "bill_count", "request_count", "pending_requests", "approved_requests"):
+            assert k in s
+        assert s["bill_count"] >= 1
+        assert s["total_service_amount"] >= 4700
+
+        # receipt upload — unsupported content type -> 400
+        r_bad = requests.post(f"{API}/service-bills/{bid}/receipt", headers=_hdr(user_token),
+                              files={"file": ("a.txt", b"hi", "text/plain")})
+        assert r_bad.status_code == 400
+
+        # valid PNG upload
+        png = _make_png_bytes()
+        r_img = requests.post(f"{API}/service-bills/{bid}/receipt", headers=_hdr(user_token),
+                              files={"file": ("bill.png", png, "image/png")})
+        if r_img.status_code == 503:
+            pytest.skip("Object storage unavailable")
+        assert r_img.status_code == 200, r_img.text
+        bp = r_img.json()["bill_path"]
+        assert bp
+
+        # /api/files serves service-bill photo with same authz rules
+        # owner ok
+        rf_owner = requests.get(f"{API}/files/{bp}", headers=_hdr(user_token))
+        assert rf_owner.status_code == 200
+        assert rf_owner.headers["content-type"].startswith("image/")
+        # admin ok
+        rf_adm = requests.get(f"{API}/files/{bp}", headers=_hdr(admin_token))
+        assert rf_adm.status_code == 200
+        # other user 403
+        rf_other = requests.get(f"{API}/files/{bp}", headers=_hdr(tokY))
+        assert rf_other.status_code == 403
+        # no auth 401
+        rf_unauth = requests.get(f"{API}/files/{bp}")
+        assert rf_unauth.status_code == 401
+
+        # non-owner cannot upload receipt
+        r_forbid2 = requests.post(f"{API}/service-bills/{bid}/receipt", headers=_hdr(tokY),
+                                  files={"file": ("bill.png", png, "image/png")})
+        assert r_forbid2.status_code == 403
+
+        # DELETE — non-owner cannot
+        r_del_forbid = requests.delete(f"{API}/service-bills/{bid}", headers=_hdr(tokY))
+        assert r_del_forbid.status_code == 403
+        # owner can
+        r_del = requests.delete(f"{API}/service-bills/{bid}", headers=_hdr(user_token))
+        assert r_del.status_code == 200
+
+        # cleanup
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
+
+    def test_ocr_endpoint_schema(self, user_token):
+        png = _make_png_bytes()
+        r = requests.post(f"{API}/service-bills/ocr", headers=_hdr(user_token),
+                          files={"file": ("bill.png", png, "image/png")}, timeout=90)
+        if r.status_code in (502, 503):
+            pytest.skip(f"OCR/LLM unavailable in env: {r.status_code} {r.text[:200]}")
+        assert r.status_code == 200, r.text
+        d = r.json()
+        for k in ("vehicle_number", "date", "total_amount", "vendor", "items", "remarks", "raw"):
+            assert k in d, f"missing key {k}"
+        assert isinstance(d["items"], list)
+
+
+# ---------- Iteration 6: Notifications ----------
+class TestIter6Notifications:
+    def test_list_read_and_read_all(self, admin_token, user_token):
+        # Create a vehicle + request to guarantee a notification lands on admin
+        vid = requests.post(f"{API}/vehicles", headers=_hdr(admin_token),
+                            json={"number": f"NT-{uuid.uuid4().hex[:6].upper()}", "name": "NT",
+                                  "fuel_type": "Petrol", "initial_odometer": 0}).json()["id"]
+        rid = requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                            json={"vehicle_id": vid, "title": "Notif test", "description": "d",
+                                  "estimated_cost": 1}).json()["id"]
+
+        # admin list (all + unread_only)
+        all_n = requests.get(f"{API}/notifications", headers=_hdr(admin_token)).json()
+        assert isinstance(all_n, list)
+        target = next(n for n in all_n if rid in (n.get("link") or ""))
+        unread_n = requests.get(f"{API}/notifications", headers=_hdr(admin_token),
+                                params={"unread_only": "true"}).json()
+        assert any(n["id"] == target["id"] for n in unread_n)
+
+        # mark one as read
+        rr = requests.post(f"{API}/notifications/{target['id']}/read", headers=_hdr(admin_token))
+        assert rr.status_code == 200
+        unread_after = requests.get(f"{API}/notifications", headers=_hdr(admin_token),
+                                    params={"unread_only": "true"}).json()
+        assert not any(n["id"] == target["id"] for n in unread_after)
+
+        # cannot mark someone else's notification
+        r_bad = requests.post(f"{API}/notifications/{target['id']}/read", headers=_hdr(user_token))
+        assert r_bad.status_code == 404
+
+        # generate more admin notifications and use read-all
+        for i in range(2):
+            requests.post(f"{API}/service-requests", headers=_hdr(user_token),
+                          json={"vehicle_id": vid, "title": f"Bulk {i}", "description": "d",
+                                "estimated_cost": 1})
+        ra = requests.post(f"{API}/notifications/read-all", headers=_hdr(admin_token))
+        assert ra.status_code == 200
+        left = requests.get(f"{API}/notifications", headers=_hdr(admin_token),
+                            params={"unread_only": "true"}).json()
+        assert left == []
+
+        # notifications endpoint requires auth
+        r_unauth = requests.get(f"{API}/notifications")
+        assert r_unauth.status_code == 401
+
+        # cleanup
+        for req in requests.get(f"{API}/service-requests", headers=_hdr(admin_token),
+                                params={"vehicle_id": vid}).json():
+            requests.delete(f"{API}/service-requests/{req['id']}", headers=_hdr(admin_token))
+        requests.delete(f"{API}/vehicles/{vid}", headers=_hdr(admin_token))
