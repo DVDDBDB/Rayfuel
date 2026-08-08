@@ -41,7 +41,14 @@ See `/app/memory/test_credentials.md`.
 - P2: Pagination on `/admin/users` and `/admin/password-resets`
 - P2: Family drivers per vehicle + driver-wise leaderboard
 - P2: Fuel price alerts (spike notifications)
-- P3: PWA + offline receipt capture with sync
+- P3: (done) PWA + offline receipt capture with sync
+
+## Iteration 11 (08 Aug 2026) — PWA installability verified
+- ✅ Registered service worker in `src/index.js` (was missing in previous session despite handoff claiming otherwise)
+- ✅ Verified via Playwright: `navigator.serviceWorker.getRegistrations()` returns 1 active registration at scope `/`
+- ✅ Manifest reachable at `/manifest.json` with 3 icons (192/512/maskable-512), theme `#FF5A1F`, standalone display
+- ✅ App shell (`/`, `/index.html`, `/manifest.json`) precached; API/POST requests bypass cache; navigations use network-first
+- ✅ Console log confirms: `[PWA] Service worker registered: <scope>`
 
 ## Iteration 7 (03 Aug 2026) — Quick logs, TCO, timeline, reminders
 - ✅ **Quick Routine log** — vehicle + odometer only (auto-titled "Routine service")

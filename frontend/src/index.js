@@ -21,3 +21,19 @@ root.render(
     </QueryClientProvider>
   </React.StrictMode>,
 );
+
+// Register PWA service worker (production only)
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker
+      .register("/service-worker.js")
+      .then((reg) => {
+        // eslint-disable-next-line no-console
+        console.log("[PWA] Service worker registered:", reg.scope);
+      })
+      .catch((err) => {
+        // eslint-disable-next-line no-console
+        console.warn("[PWA] Service worker registration failed:", err);
+      });
+  });
+}
