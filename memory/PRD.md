@@ -43,6 +43,15 @@ See `/app/memory/test_credentials.md`.
 - P2: Fuel price alerts (spike notifications)
 - P3: (done) PWA + offline receipt capture with sync
 
+## Iteration 13 (10 Aug 2026) — Portable storage + bottom tab bar
+- ✅ **Bottom Tab Bar (mobile)** — Replaced hamburger with a fixed 5-tab bottom nav (Home · Refuels · **[+]** center FAB · Reports · More). Center FAB is elevated in orange for one-thumb refuel logging. "More" opens a bottom sheet with Service, Vehicles (admin), Settings, Sign out. Respects `env(safe-area-inset-bottom)` for iOS notch.
+- ✅ **Pluggable object storage** — Refactored `put_object`/`get_object` in `server.py` to support three backends via `STORAGE_BACKEND` env var:
+  - `emergent` (default) — original Emergent Object Storage
+  - `local` — writes to `LOCAL_STORAGE_DIR` (default `/app/backend/uploads`), with directory-traversal guard and sibling `.ct` files preserving content-type
+  - `s3` — S3-compatible (AWS S3, MinIO, Cloudflare R2, DO Spaces) via `boto3` — configured with `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`
+- ✅ Verified: Emergent backend still returns 200 on upload; local backend put/get round-trip works; traversal payloads safely contained inside base dir.
+- ✅ Desktop layout unaffected — top nav preserved, bottom tab bar hidden `md:hidden`.
+
 ## Iteration 12 (08 Aug 2026) — Google Gemini direct fallback + mobile nav
 - ✅ **Mobile hamburger navigation** — Refuels/Reports/Service/Vehicles/Settings were previously unreachable on phones (`hidden md:flex` with no mobile alternative). Added a full-width mobile menu panel with all destinations + New Refuel CTA + Sign-out. Verified on 390×844 viewport.
 - ✅ **OCR provider fallback** — Extracted a shared `_run_vision_ocr()` helper. Emergent LLM key is still the primary path; if it fails (invalid key / depleted balance) OR is unset, and `GOOGLE_API_KEY` is configured, the app falls back to calling Google Gemini directly via `google-genai` SDK (model configurable via `GEMINI_MODEL`, defaults to `gemini-flash-latest`). Applies to both receipt OCR and service-bill OCR.

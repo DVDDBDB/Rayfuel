@@ -1,7 +1,20 @@
 import { useState } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
-import { Gauge, LogOut, Fuel, LayoutDashboard, ClipboardList, BarChart3, Car, Plus, Settings as SettingsIcon, Wrench, Menu, X } from "lucide-react";
+import {
+  Gauge,
+  LogOut,
+  Fuel,
+  LayoutDashboard,
+  ClipboardList,
+  BarChart3,
+  Car,
+  Plus,
+  Settings as SettingsIcon,
+  Wrench,
+  MoreHorizontal,
+  X,
+} from "lucide-react";
 import OfflineIndicator from "@/components/OfflineIndicator";
 import NotificationsBell from "@/components/NotificationsBell";
 
@@ -10,17 +23,24 @@ const linkBase =
 const linkClass = ({ isActive }) =>
   `${linkBase} ${isActive ? "text-white bg-[#1A1A1A] border-b-2 border-[#FF5A1F]" : "text-[#A3A3A3] hover:text-white hover:bg-[#141414]"}`;
 
-const mobileLinkBase =
-  "px-4 py-3 text-base font-semibold tracking-tight transition-colors duration-200 flex items-center gap-3 border-l-2";
-const mobileLinkClass = ({ isActive }) =>
-  `${mobileLinkBase} ${isActive ? "text-white bg-[#1A1A1A] border-[#FF5A1F]" : "text-[#A3A3A3] hover:text-white hover:bg-[#141414] border-transparent"}`;
+// Bottom tab (mobile) — icon on top, label below
+const tabBase =
+  "flex-1 flex flex-col items-center justify-center gap-1 py-2 text-[10px] font-semibold tracking-wide uppercase transition-colors duration-200";
+const tabClass = ({ isActive }) =>
+  `${tabBase} ${isActive ? "text-[#FF5A1F]" : "text-[#A3A3A3] hover:text-white"}`;
+
+// "More" sheet row
+const sheetRowBase =
+  "flex items-center gap-3 px-5 py-4 text-base font-semibold tracking-tight border-l-2 transition-colors duration-200";
+const sheetRowClass = ({ isActive }) =>
+  `${sheetRowBase} ${isActive ? "text-white bg-[#1A1A1A] border-[#FF5A1F]" : "text-[#A3A3A3] hover:text-white hover:bg-[#141414] border-transparent"}`;
 
 export default function Layout({ children }) {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const isAdmin = user && user.role === "admin";
-  const [mobileOpen, setMobileOpen] = useState(false);
-  const closeMobile = () => setMobileOpen(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const closeMore = () => setMoreOpen(false);
 
   const handleLogout = async () => {
     await logout();
@@ -40,6 +60,7 @@ export default function Layout({ children }) {
               <span className="ft-overline text-[9px]">Command · Analyse · Optimise</span>
             </div>
           </NavLink>
+          {/* Desktop nav (unchanged) */}
           <nav className="hidden md:flex items-center gap-1">
             <NavLink to="/" end className={linkClass} data-testid="nav-dashboard">
               <LayoutDashboard size={16} /> Dashboard
@@ -75,78 +96,121 @@ export default function Layout({ children }) {
             {user && user !== false && (
               <button
                 onClick={handleLogout}
-                className="hidden sm:inline-flex text-[#A3A3A3] hover:text-white text-sm items-center gap-2 px-3 py-2 hover:bg-[#141414] transition-colors duration-200"
+                className="hidden md:inline-flex text-[#A3A3A3] hover:text-white text-sm items-center gap-2 px-3 py-2 hover:bg-[#141414] transition-colors duration-200"
                 data-testid="logout-button"
               >
                 <LogOut size={16} />
-                <span className="hidden sm:inline">{user.name || user.email}</span>
+                <span className="hidden md:inline">{user.name || user.email}</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => setMobileOpen((v) => !v)}
-              className="md:hidden inline-flex items-center justify-center w-10 h-10 text-white hover:bg-[#141414] transition-colors"
-              aria-label="Open menu"
-              aria-expanded={mobileOpen}
-              data-testid="mobile-menu-toggle"
-            >
-              {mobileOpen ? <X size={22} /> : <Menu size={22} />}
-            </button>
           </div>
         </div>
-        {mobileOpen && (
+      </header>
+
+      {/* Main content — extra bottom padding on mobile so the fixed tab bar never covers content */}
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-12 relative z-10 pb-28 md:pb-12">
+        {children}
+      </main>
+
+      {/* "More" bottom sheet — mobile only, above the tab bar */}
+      {moreOpen && (
+        <>
           <div
-            className="md:hidden border-t border-[#262626] bg-[#0A0A0A]"
-            data-testid="mobile-menu-panel"
+            className="md:hidden fixed inset-0 z-40 bg-black/60 backdrop-blur-sm"
+            onClick={closeMore}
+            data-testid="mobile-more-backdrop"
+          />
+          <div
+            className="md:hidden fixed left-0 right-0 z-50 bg-[#0A0A0A] border-t border-[#262626] shadow-2xl"
+            style={{ bottom: "calc(64px + env(safe-area-inset-bottom, 0px))" }}
+            data-testid="mobile-more-sheet"
           >
-            <nav className="flex flex-col py-2">
-              <NavLink to="/" end className={mobileLinkClass} onClick={closeMobile} data-testid="mobile-nav-dashboard">
-                <LayoutDashboard size={18} /> Dashboard
-              </NavLink>
-              <NavLink to="/refuels" className={mobileLinkClass} onClick={closeMobile} data-testid="mobile-nav-refuels">
-                <ClipboardList size={18} /> Refuels
-              </NavLink>
-              <NavLink to="/reports" className={mobileLinkClass} onClick={closeMobile} data-testid="mobile-nav-reports">
-                <BarChart3 size={18} /> Reports
-              </NavLink>
-              <NavLink to="/service" className={mobileLinkClass} onClick={closeMobile} data-testid="mobile-nav-service">
-                <Wrench size={18} /> Service
+            <div className="flex items-center justify-between px-5 py-3 border-b border-[#262626]">
+              <span className="ft-overline text-xs">MORE</span>
+              <button
+                onClick={closeMore}
+                className="text-[#A3A3A3] hover:text-white p-1"
+                aria-label="Close"
+                data-testid="mobile-more-close"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <nav className="flex flex-col py-1">
+              <NavLink to="/service" className={sheetRowClass} onClick={closeMore} data-testid="more-nav-service">
+                <Wrench size={18} /> Service & Repair
               </NavLink>
               {isAdmin && (
-                <NavLink to="/vehicles" className={mobileLinkClass} onClick={closeMobile} data-testid="mobile-nav-vehicles">
+                <NavLink to="/vehicles" className={sheetRowClass} onClick={closeMore} data-testid="more-nav-vehicles">
                   <Car size={18} /> Vehicles
                 </NavLink>
               )}
-              <NavLink to="/settings" className={mobileLinkClass} onClick={closeMobile} data-testid="mobile-nav-settings">
+              <NavLink to="/settings" className={sheetRowClass} onClick={closeMore} data-testid="more-nav-settings">
                 <SettingsIcon size={18} /> Settings
-              </NavLink>
-              <NavLink
-                to="/new"
-                onClick={closeMobile}
-                className="mx-4 mt-2 mb-3 inline-flex items-center justify-center gap-2 bg-[#FF5A1F] text-black px-4 py-3 text-sm font-bold hover:bg-[#E04F1A] transition-colors duration-200"
-                data-testid="mobile-cta-new-refuel"
-              >
-                <Plus size={18} /> New Refuel
               </NavLink>
               {user && user !== false && (
                 <button
-                  onClick={() => { closeMobile(); handleLogout(); }}
-                  className="mx-4 mb-3 text-[#A3A3A3] hover:text-white text-sm inline-flex items-center justify-center gap-2 px-3 py-3 border border-[#262626] hover:bg-[#141414] transition-colors duration-200"
-                  data-testid="mobile-logout-button"
+                  onClick={() => { closeMore(); handleLogout(); }}
+                  className="flex items-center gap-3 px-5 py-4 text-base font-semibold text-[#A3A3A3] hover:text-white hover:bg-[#141414] border-l-2 border-transparent transition-colors duration-200"
+                  data-testid="more-logout-button"
                 >
-                  <LogOut size={16} /> Sign out ({user.name || user.email})
+                  <LogOut size={18} /> Sign out
+                  <span className="ml-auto text-xs text-[#737373] font-mono truncate max-w-[45%]">
+                    {user.name || user.email}
+                  </span>
                 </button>
               )}
             </nav>
           </div>
-        )}
-      </header>
+        </>
+      )}
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-12 relative z-10">
-        {children}
-      </main>
+      {/* Bottom Tab Bar (mobile only) */}
+      <nav
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#0A0A0A] border-t border-[#262626]"
+        style={{ paddingBottom: "env(safe-area-inset-bottom, 0px)" }}
+        data-testid="mobile-tab-bar"
+      >
+        <div className="flex items-stretch h-16 relative">
+          <NavLink to="/" end className={tabClass} data-testid="tab-dashboard">
+            <LayoutDashboard size={20} />
+            <span>Home</span>
+          </NavLink>
+          <NavLink to="/refuels" className={tabClass} data-testid="tab-refuels">
+            <ClipboardList size={20} />
+            <span>Refuels</span>
+          </NavLink>
 
-      <footer className="border-t border-[#262626] mt-16">
+          {/* Center FAB — elevated + orange */}
+          <div className="flex-1 relative">
+            <NavLink
+              to="/new"
+              className="absolute left-1/2 -translate-x-1/2 -top-5 w-14 h-14 bg-[#FF5A1F] hover:bg-[#E04F1A] text-black flex items-center justify-center shadow-lg shadow-[#FF5A1F]/30 transition-colors"
+              aria-label="New Refuel"
+              data-testid="tab-new-refuel"
+            >
+              <Plus size={26} strokeWidth={2.5} />
+            </NavLink>
+          </div>
+
+          <NavLink to="/reports" className={tabClass} data-testid="tab-reports">
+            <BarChart3 size={20} />
+            <span>Reports</span>
+          </NavLink>
+          <button
+            type="button"
+            onClick={() => setMoreOpen((v) => !v)}
+            className={`${tabBase} ${moreOpen ? "text-[#FF5A1F]" : "text-[#A3A3A3] hover:text-white"}`}
+            aria-expanded={moreOpen}
+            data-testid="tab-more"
+          >
+            <MoreHorizontal size={20} />
+            <span>More</span>
+          </button>
+        </div>
+      </nav>
+
+      <footer className="border-t border-[#262626] mt-16 hidden md:block">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 flex items-center justify-between text-[#737373] text-xs">
           <span className="ft-overline">FUELTRACK · v0.1</span>
           <span className="font-mono flex items-center gap-2">

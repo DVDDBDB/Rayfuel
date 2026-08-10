@@ -36,14 +36,49 @@ JWT_TTL_HOURS = 24 * 7
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("fueltrack")
 
-# ---------- Emergent Object Storage ----------
+# ---------- Object Storage (Emergent | Local | S3) ----------
 STORAGE_URL = "https://integrations.emergentagent.com/objstore/api/v1/storage"
 EMERGENT_KEY = os.environ.get("EMERGENT_LLM_KEY", "")
 APP_NAME = "fueltrack"
 _storage_key: Optional[str] = None
 
+# STORAGE_BACKEND: "emergent" (default) | "local" | "s3"
+STORAGE_BACKEND = os.environ.get("STORAGE_BACKEND", "emergent").strip().lower()
+LOCAL_STORAGE_DIR = os.environ.get("LOCAL_STORAGE_DIR", "/app/backend/uploads").strip()
+
+# S3-compatible (works with AWS S3, MinIO, Cloudflare R2, DO Spaces, etc.)
+S3_ENDPOINT = os.environ.get("S3_ENDPOINT", "").strip()  # e.g. https://s3.amazonaws.com
+S3_REGION = os.environ.get("S3_REGION", "us-east-1").strip()
+S3_BUCKET = os.environ.get("S3_BUCKET", "").strip()
+S3_ACCESS_KEY = os.environ.get("S3_ACCESS_KEY", "").strip()
+S3_SECRET_KEY = os.environ.get("S3_SECRET_KEY", "").strip()
+
+_s3_client = None
+
+
+def _get_s3_client():
+    global _s3_client
+    if _s3_client is not None:
+        return _s3_client
+    try:
+        import boto3
+        from botocore.client import Config as BotoConfig
+        _s3_client = boto3.client(
+            "s3",
+            endpoint_url=S3_ENDPOINT or None,
+            region_name=S3_REGION,
+            aws_access_key_id=S3_ACCESS_KEY or None,
+            aws_secret_access_key=S3_SECRET_KEY or None,
+            config=BotoConfig(signature_version="s3v4"),
+        )
+        return _s3_client
+    except Exception as e:
+        logger.warning("S3 client init failed: %s", e)
+        return None
+
 
 def init_storage() -> Optional[str]:
+    """Legacy Emergent storage-key bootstrap. Only used when STORAGE_BACKEND=emergent."""
     global _storage_key
     if _storage_key:
         return _storage_key
@@ -60,6 +95,74 @@ def init_storage() -> Optional[str]:
 
 
 def put_object(path: str, data: bytes, content_type: str) -> dict:
+    if STORAGE_BACKEND == "local":
+        return _put_local(path, data, content_type)
+    if STORAGE_BACKEND == "s3":
+        return _put_s3(path, data, content_type)
+    return _put_emergent(path, data, content_type)
+
+
+def get_object(path: str) -> tuple:
+    if STORAGE_BACKEND == "local":
+        return _get_local(path)
+    if STORAGE_BACKEND == "s3":
+        return _get_s3(path)
+    return _get_emergent(path)
+
+
+# --- Local filesystem backend ---
+def _safe_local_path(path: str) -> Path:
+    # Prevent directory traversal
+    clean = os.path.normpath("/" + path).lstrip("/")
+    if ".." in clean.split(os.sep):
+        raise HTTPException(400, "Invalid path")
+    base = Path(LOCAL_STORAGE_DIR).resolve()
+    full = (base / clean).resolve()
+    if not str(full).startswith(str(base)):
+        raise HTTPException(400, "Invalid path")
+    return full
+
+
+def _put_local(path: str, data: bytes, content_type: str) -> dict:
+    full = _safe_local_path(path)
+    full.parent.mkdir(parents=True, exist_ok=True)
+    full.write_bytes(data)
+    # Store content-type alongside (sibling .ct file) so we can serve it back
+    (full.parent / f".{full.name}.ct").write_text(content_type)
+    return {"path": path}
+
+
+def _get_local(path: str) -> tuple:
+    full = _safe_local_path(path)
+    if not full.exists():
+        raise HTTPException(404, "File not found")
+    ct_file = full.parent / f".{full.name}.ct"
+    ct = ct_file.read_text().strip() if ct_file.exists() else (mimetypes.guess_type(str(full))[0] or "application/octet-stream")
+    return full.read_bytes(), ct
+
+
+# --- S3-compatible backend ---
+def _put_s3(path: str, data: bytes, content_type: str) -> dict:
+    s3 = _get_s3_client()
+    if not s3 or not S3_BUCKET:
+        raise HTTPException(503, "S3 storage not configured")
+    s3.put_object(Bucket=S3_BUCKET, Key=path, Body=data, ContentType=content_type)
+    return {"path": path}
+
+
+def _get_s3(path: str) -> tuple:
+    s3 = _get_s3_client()
+    if not s3 or not S3_BUCKET:
+        raise HTTPException(503, "S3 storage not configured")
+    try:
+        obj = s3.get_object(Bucket=S3_BUCKET, Key=path)
+    except Exception as e:
+        raise HTTPException(404, f"File not found: {e}")
+    return obj["Body"].read(), obj.get("ContentType", "application/octet-stream")
+
+
+# --- Emergent backend (original) ---
+def _put_emergent(path: str, data: bytes, content_type: str) -> dict:
     key = init_storage()
     if not key:
         raise HTTPException(503, "Object storage unavailable")
@@ -70,7 +173,6 @@ def put_object(path: str, data: bytes, content_type: str) -> dict:
         timeout=120,
     )
     if r.status_code == 403:
-        # refresh key and retry once
         global _storage_key
         _storage_key = None
         key = init_storage()
@@ -84,7 +186,7 @@ def put_object(path: str, data: bytes, content_type: str) -> dict:
     return r.json()
 
 
-def get_object(path: str) -> tuple:
+def _get_emergent(path: str) -> tuple:
     key = init_storage()
     if not key:
         raise HTTPException(503, "Object storage unavailable")
