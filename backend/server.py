@@ -818,12 +818,61 @@ def _extract_json_block(text: str) -> Optional[dict]:
     return None
 
 
+async def _run_vision_ocr(system: str, prompt: str, b64_image: str, session_prefix: str = "ocr") -> str:
+    """Run vision OCR using Emergent LLM key first; fall back to direct Google Gemini
+    when the Emergent proxy is unavailable or GOOGLE_API_KEY is explicitly configured.
+    Returns raw text response from the model.
+    """
+    emergent_key = os.environ.get("EMERGENT_LLM_KEY", "").strip()
+    google_key = os.environ.get("GOOGLE_API_KEY", "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+
+    emergent_error: Optional[Exception] = None
+    if emergent_key:
+        try:
+            from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
+            chat = LlmChat(
+                api_key=emergent_key,
+                session_id=f"{session_prefix}-{uuid.uuid4()}",
+                system_message=system,
+            ).with_model("gemini", "gemini-3-flash-preview")
+            img = ImageContent(image_base64=b64_image)
+            msg = UserMessage(text=prompt, file_contents=[img])
+            reply = await chat.send_message(msg)
+            return reply if isinstance(reply, str) else str(reply)
+        except Exception as e:
+            emergent_error = e
+            logger.warning("Emergent OCR failed, will try Google fallback if configured: %s", e)
+
+    if google_key:
+        try:
+            from google import genai
+            from google.genai import types as genai_types
+            client = genai.Client(api_key=google_key)
+            image_bytes = base64.b64decode(b64_image)
+            response = await asyncio.to_thread(
+                client.models.generate_content,
+                model=os.environ.get("GEMINI_MODEL", "gemini-flash-latest"),
+                contents=[
+                    genai_types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+                    f"{system}\n\n{prompt}",
+                ],
+                config=genai_types.GenerateContentConfig(temperature=0.1),
+            )
+            return response.text or ""
+        except Exception as e:
+            logger.exception("Google Gemini direct OCR failed")
+            raise HTTPException(502, f"OCR failed (Google fallback): {e}")
+
+    # No key at all
+    if emergent_error:
+        raise HTTPException(502, f"OCR failed: {emergent_error}")
+    raise HTTPException(503, "OCR not configured: set EMERGENT_LLM_KEY or GOOGLE_API_KEY")
+
+
 @api.post("/ocr/receipt", response_model=OcrOut)
 async def ocr_receipt(
     file: UploadFile = File(...), user: dict = Depends(get_current_user)
 ):
-    from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
-
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(400, "Empty file")
@@ -838,25 +887,15 @@ async def ocr_receipt(
         "refuelled_at (ISO 8601 datetime like 2025-04-12T18:32:00, string). "
         "Do not include currency symbols or units — numbers only. No commentary."
     )
-    llm_key = os.environ.get("EMERGENT_LLM_KEY", "")
-    chat = LlmChat(
-        api_key=llm_key,
-        session_id=f"ocr-{uuid.uuid4()}",
-        system_message=system,
-    ).with_model("gemini", "gemini-3-flash-preview")
-
-    img = ImageContent(image_base64=b64)
-    msg = UserMessage(
-        text="Extract the required fields from this fuel receipt image.",
-        file_contents=[img],
-    )
+    prompt = "Extract the required fields from this fuel receipt image."
     try:
-        reply = await chat.send_message(msg)
+        text = await _run_vision_ocr(system, prompt, b64, session_prefix="ocr")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("OCR call failed")
         raise HTTPException(502, f"OCR failed: {e}")
 
-    text = reply if isinstance(reply, str) else str(reply)
     parsed = _extract_json_block(text) or {}
     out = OcrOut(
         amount=_to_float(parsed.get("amount")),
@@ -1170,8 +1209,6 @@ class BillOcrOut(BaseModel):
 
 @api.post("/service-bills/ocr", response_model=BillOcrOut)
 async def ocr_service_bill(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
-    from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
-
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(400, "Empty file")
@@ -1188,25 +1225,15 @@ async def ocr_service_bill(file: UploadFile = File(...), user: dict = Depends(ge
         "remarks (any short summary/note if useful). "
         "Do not include currency symbols or units. No commentary."
     )
-    llm_key = os.environ.get("EMERGENT_LLM_KEY", "")
-    chat = LlmChat(
-        api_key=llm_key,
-        session_id=f"bill-ocr-{uuid.uuid4()}",
-        system_message=system,
-    ).with_model("gemini", "gemini-3-flash-preview")
-
-    img = ImageContent(image_base64=b64)
-    msg = UserMessage(
-        text="Extract the required fields from this vehicle service/repair bill image.",
-        file_contents=[img],
-    )
+    prompt = "Extract the required fields from this vehicle service/repair bill image."
     try:
-        reply = await chat.send_message(msg)
+        text = await _run_vision_ocr(system, prompt, b64, session_prefix="bill-ocr")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("Service-bill OCR failed")
         raise HTTPException(502, f"OCR failed: {e}")
 
-    text = reply if isinstance(reply, str) else str(reply)
     parsed = _extract_json_block(text) or {}
     items_in = parsed.get("items") or []
     items = []

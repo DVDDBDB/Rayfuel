@@ -43,6 +43,11 @@ See `/app/memory/test_credentials.md`.
 - P2: Fuel price alerts (spike notifications)
 - P3: (done) PWA + offline receipt capture with sync
 
+## Iteration 12 (08 Aug 2026) — Google Gemini direct fallback + mobile nav
+- ✅ **Mobile hamburger navigation** — Refuels/Reports/Service/Vehicles/Settings were previously unreachable on phones (`hidden md:flex` with no mobile alternative). Added a full-width mobile menu panel with all destinations + New Refuel CTA + Sign-out. Verified on 390×844 viewport.
+- ✅ **OCR provider fallback** — Extracted a shared `_run_vision_ocr()` helper. Emergent LLM key is still the primary path; if it fails (invalid key / depleted balance) OR is unset, and `GOOGLE_API_KEY` is configured, the app falls back to calling Google Gemini directly via `google-genai` SDK (model configurable via `GEMINI_MODEL`, defaults to `gemini-flash-latest`). Applies to both receipt OCR and service-bill OCR.
+- ✅ `.env` now includes `GOOGLE_API_KEY=""` placeholder.
+
 ## Iteration 11 (08 Aug 2026) — PWA installability verified
 - ✅ Registered service worker in `src/index.js` (was missing in previous session despite handoff claiming otherwise)
 - ✅ Verified via Playwright: `navigator.serviceWorker.getRegistrations()` returns 1 active registration at scope `/`
