@@ -14,6 +14,7 @@ import {
   Wrench,
   MoreHorizontal,
   X,
+  FileCheck,
 } from "lucide-react";
 import OfflineIndicator from "@/components/OfflineIndicator";
 import NotificationsBell from "@/components/NotificationsBell";
@@ -73,6 +74,9 @@ export default function Layout({ children }) {
             </NavLink>
             <NavLink to="/service" className={linkClass} data-testid="nav-service">
               <Wrench size={16} /> Service
+            </NavLink>
+            <NavLink to="/documents" className={linkClass} data-testid="nav-documents">
+              <FileCheck size={16} /> Docs
             </NavLink>
             {isAdmin && (
               <NavLink to="/vehicles" className={linkClass} data-testid="nav-vehicles">
@@ -139,6 +143,9 @@ export default function Layout({ children }) {
             <nav className="flex flex-col py-1">
               <NavLink to="/service" className={sheetRowClass} onClick={closeMore} data-testid="more-nav-service">
                 <Wrench size={18} /> Service & Repair
+              </NavLink>
+              <NavLink to="/documents" className={sheetRowClass} onClick={closeMore} data-testid="more-nav-documents">
+                <FileCheck size={18} /> Fleet Documents
               </NavLink>
               {isAdmin && (
                 <NavLink to="/vehicles" className={sheetRowClass} onClick={closeMore} data-testid="more-nav-vehicles">

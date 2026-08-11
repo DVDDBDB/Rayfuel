@@ -1806,6 +1806,92 @@ async def documents_expiring(user: dict = Depends(get_current_user)):
     return out
 
 
+@api.get("/documents/status")
+async def documents_status(user: dict = Depends(get_current_user)):
+    """Fleet-wide document status. For each vehicle returns the LATEST RC, Insurance
+    and PUC (or nulls) with expiry evaluation."""
+    today = datetime.now(timezone.utc).date()
+    vehicles = await db.vehicles.find({}, {"_id": 0}).sort("number", 1).to_list(1000)
+    result = []
+    for v in vehicles:
+        vid = v["id"]
+        row: dict = {
+            "vehicle_id": vid,
+            "vehicle_number": v.get("number"),
+            "vehicle_name": v.get("name"),
+            "documents": {},
+        }
+        for doc_type, (_, _, expiry_field, _) in DOC_META_BE.items():
+            latest = await db.vehicle_documents.find_one(
+                {"vehicle_id": vid, "doc_type": doc_type},
+                sort=[("uploaded_at", -1)],
+            )
+            if not latest:
+                row["documents"][doc_type] = {"present": False}
+                continue
+            fields = latest.get("ocr_fields") or {}
+            entry = {
+                "present": True,
+                "document_id": latest["id"],
+                "uploaded_at": latest.get("uploaded_at"),
+                "summary": latest.get("ocr_summary"),
+            }
+            # Type-specific highlight fields
+            if doc_type == "rc":
+                entry["registration_number"] = fields.get("registration_number")
+                entry["owner_name"] = fields.get("owner_name")
+                entry["expiry_date"] = fields.get("expiry_date")
+                entry["fitness_valid_upto"] = fields.get("fitness_valid_upto")
+            elif doc_type == "insurance":
+                entry["policy_number"] = fields.get("policy_number")
+                entry["insurer"] = fields.get("insurer")
+            elif doc_type == "puc":
+                entry["certificate_number"] = fields.get("certificate_number")
+                entry["testing_center"] = fields.get("testing_center")
+            # Expiry evaluation (uses schema-defined expiry_field where present)
+            if expiry_field:
+                raw = fields.get(expiry_field)
+                entry["expiry_field"] = expiry_field
+                entry["expiry_date"] = raw
+                if raw:
+                    try:
+                        expiry_date = datetime.fromisoformat(str(raw)[:10]).date()
+                        entry["days_left"] = (expiry_date - today).days
+                    except Exception:
+                        entry["days_left"] = None
+                else:
+                    entry["days_left"] = None
+            row["documents"][doc_type] = entry
+        # Compute a per-vehicle severity so the frontend can filter easily
+        sev = "ok"
+        for dt in ("insurance", "puc"):
+            d = row["documents"].get(dt, {})
+            if not d.get("present"):
+                sev = _worst(sev, "missing")
+            elif d.get("days_left") is None:
+                sev = _worst(sev, "unknown")
+            elif d["days_left"] < 0:
+                sev = _worst(sev, "expired")
+            elif d["days_left"] <= 30:
+                sev = _worst(sev, "warn")
+        if not row["documents"].get("rc", {}).get("present"):
+            sev = _worst(sev, "missing")
+        row["severity"] = sev
+        result.append(row)
+    # Group summary counts
+    counts = {"total": len(result), "ok": 0, "warn": 0, "expired": 0, "missing": 0, "unknown": 0}
+    for r in result:
+        counts[r["severity"]] = counts.get(r["severity"], 0) + 1
+    return {"rows": result, "counts": counts}
+
+
+_SEV_ORDER = {"ok": 0, "unknown": 1, "missing": 2, "warn": 3, "expired": 4}
+
+
+def _worst(a: str, b: str) -> str:
+    return a if _SEV_ORDER.get(a, 0) >= _SEV_ORDER.get(b, 0) else b
+
+
 # Legacy endpoint kept for older client versions
 @api.get("/insurance/expiring")
 async def insurance_expiring(user: dict = Depends(get_current_user)):

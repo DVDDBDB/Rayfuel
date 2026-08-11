@@ -43,6 +43,17 @@ See `/app/memory/test_credentials.md`.
 - P2: Fuel price alerts (spike notifications)
 - P3: (done) PWA + offline receipt capture with sync
 
+## Iteration 16 (11 Aug 2026) — Fleet Documents Report
+- ✅ **`GET /api/documents/status`** — new endpoint returning every vehicle plus its latest RC / Insurance / PUC with `days_left`, key highlight fields (registration_number, insurer, testing_center etc.) and a computed per-vehicle severity: `ok | warn | expired | missing | unknown`. Includes summary counts.
+- ✅ **New `/documents` page (`FleetDocuments.jsx`)** — fleet-compliance dashboard for owners/admins:
+  - 5 summary tiles: Total · All Good · Renewal Due · Expired · Missing Docs
+  - Filter chips: All / Needs attention / Expired / Missing / All Good
+  - Desktop: sortable table (Vehicle · RC · Insurance · PUC · Open)
+  - Mobile: stacked cards with 3-column pill grid
+  - Colour-coded pills — green (valid / on file), orange (renew ≤30d), red (expired), grey (missing) — with subtitle showing insurer/testing centre and expiry date
+- ✅ Nav integration: **Docs** entry added to desktop top nav + **Fleet Documents** entry in mobile More sheet.
+- ✅ Verified in preview — filters work, mixed-state rows render (renewing insurance next to missing PUC/RC on same vehicle), all pills tap through to the vehicle detail.
+
 ## Iteration 15 (11 Aug 2026) — PUC support · Document history · Manual editing
 - ✅ **PUC as third doc type** — new OCR schema extracts certificate_number, registration_number, testing_center, fuel_type, issue_date, valid_upto, co_pct, hc_ppm, co2_pct, smoke_density, operator_name. Verified against a real Haryana PUC image: all 11 fields returned including CO 0.007%, HC 20 ppm, CO₂ 13.6%.
 - ✅ **Document history preserved** — no more auto-delete. Every upload is appended; the newest per doc_type is auto-tagged **ACTIVE**, older versions collapse behind a "Show history" toggle marked **ARCHIVED**. Perfect for year-over-year comparisons.
