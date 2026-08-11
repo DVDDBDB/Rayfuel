@@ -217,7 +217,7 @@ export default function VehicleDocuments({ vehicleId }) {
           <input
             ref={inputs[t]}
             type="file"
-            accept="image/jpeg,image/png,image/webp"
+            accept="image/jpeg,image/png,image/webp,application/pdf,.pdf"
             className="hidden"
             onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) uploadDoc(t, f); }}
             data-testid={`${t}-upload-input`}

@@ -43,6 +43,13 @@ See `/app/memory/test_credentials.md`.
 - P2: Fuel price alerts (spike notifications)
 - P3: (done) PWA + offline receipt capture with sync
 
+## Iteration 17 (11 Aug 2026) — Storage auto-fallback + PDF documents
+- ✅ **Storage auto-fallback** — new `_effective_backend()` helper: when `STORAGE_BACKEND=emergent` but the Emergent Object Storage API is unreachable (no `EMERGENT_LLM_KEY` or `init_storage()` returns null), uploads/reads silently degrade to local disk. Also catches runtime 503s from Emergent and falls back on-the-fly. Result: self-hosted deployments (e.g. Hostinger) never see the "Object storage unavailable" error again.
+- ✅ **PDF document uploads** — RC / Insurance / PUC now accept `application/pdf` alongside JPEG/PNG/WEBP. Max size raised to 15 MB. Gemini vision OCR passes the correct `mime_type` so it can read the PDF directly.
+  - `_run_vision_ocr` gained a `mime_type` parameter (defaults to `image/jpeg`). PDF path skips the Emergent library (its `ImageContent` is image-only) and goes straight to the Google Gemini direct path if a `GOOGLE_API_KEY` is available.
+- ✅ **ReceiptViewer** upgraded — auto-detects PDFs via content-type, shows a distinctive orange PDF thumb, opens PDFs in a full-screen iframe with an "Open in new tab" link.
+- ✅ Verified: PDF upload returns 200 with correct `.pdf` file_path; VehicleDetail renders the PDF thumb in the Insurance card; auto-fallback confirmed via unit-style test (`_effective_backend()` = `local` when key empty).
+
 ## Iteration 16 (11 Aug 2026) — Fleet Documents Report
 - ✅ **`GET /api/documents/status`** — new endpoint returning every vehicle plus its latest RC / Insurance / PUC with `days_left`, key highlight fields (registration_number, insurer, testing_center etc.) and a computed per-vehicle severity: `ok | warn | expired | missing | unknown`. Includes summary counts.
 - ✅ **New `/documents` page (`FleetDocuments.jsx`)** — fleet-compliance dashboard for owners/admins:

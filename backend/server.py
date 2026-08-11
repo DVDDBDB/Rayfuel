@@ -94,20 +94,50 @@ def init_storage() -> Optional[str]:
         return None
 
 
-def put_object(path: str, data: bytes, content_type: str) -> dict:
+def _effective_backend() -> str:
+    """Pick the effective backend at call time. If STORAGE_BACKEND=emergent
+    but Emergent is unreachable (no key), silently fall back to local disk
+    so self-hosted deployments never see a 503."""
     if STORAGE_BACKEND == "local":
-        return _put_local(path, data, content_type)
+        return "local"
     if STORAGE_BACKEND == "s3":
+        return "s3"
+    # emergent (default) — auto-degrade to local when key/API unavailable
+    if not EMERGENT_KEY:
+        return "local"
+    if init_storage() is None:
+        return "local"
+    return "emergent"
+
+
+def put_object(path: str, data: bytes, content_type: str) -> dict:
+    backend = _effective_backend()
+    if backend == "local":
+        return _put_local(path, data, content_type)
+    if backend == "s3":
         return _put_s3(path, data, content_type)
-    return _put_emergent(path, data, content_type)
+    try:
+        return _put_emergent(path, data, content_type)
+    except HTTPException:
+        # Emergent unavailable at runtime — fall back to local so uploads keep working
+        logger.warning("Emergent storage unavailable, falling back to local disk for %s", path)
+        return _put_local(path, data, content_type)
 
 
 def get_object(path: str) -> tuple:
-    if STORAGE_BACKEND == "local":
+    backend = _effective_backend()
+    if backend == "local":
         return _get_local(path)
-    if STORAGE_BACKEND == "s3":
+    if backend == "s3":
         return _get_s3(path)
-    return _get_emergent(path)
+    try:
+        return _get_emergent(path)
+    except HTTPException:
+        # Try local disk in case object was written there during a fallback
+        try:
+            return _get_local(path)
+        except HTTPException:
+            raise
 
 
 # --- Local filesystem backend ---
@@ -819,6 +849,8 @@ async def delete_refuel(rid: str, user: dict = Depends(get_current_user)):
 
 # ---------- Receipts (object storage) ----------
 _ALLOWED_MIME = {"image/jpeg", "image/png", "image/webp"}
+_ALLOWED_MIME_DOCS = {"image/jpeg", "image/png", "image/webp", "application/pdf"}
+_DOC_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "application/pdf": "pdf"}
 
 
 @api.post("/refuels/{rid}/receipt")
@@ -925,7 +957,7 @@ def _extract_json_block(text: str) -> Optional[dict]:
     return None
 
 
-async def _run_vision_ocr(system: str, prompt: str, b64_image: str, session_prefix: str = "ocr") -> str:
+async def _run_vision_ocr(system: str, prompt: str, b64_image: str, session_prefix: str = "ocr", mime_type: str = "image/jpeg") -> str:
     """Run vision OCR using Emergent LLM key first; fall back to direct Google Gemini
     when the Emergent proxy is unavailable or GOOGLE_API_KEY is explicitly configured.
     Returns raw text response from the model.
@@ -934,7 +966,8 @@ async def _run_vision_ocr(system: str, prompt: str, b64_image: str, session_pref
     google_key = os.environ.get("GOOGLE_API_KEY", "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
 
     emergent_error: Optional[Exception] = None
-    if emergent_key:
+    # emergentintegrations ImageContent only supports images — skip for PDF
+    if emergent_key and mime_type != "application/pdf":
         try:
             from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
             chat = LlmChat(
@@ -960,7 +993,7 @@ async def _run_vision_ocr(system: str, prompt: str, b64_image: str, session_pref
                 client.models.generate_content,
                 model=os.environ.get("GEMINI_MODEL", "gemini-flash-latest"),
                 contents=[
-                    genai_types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+                    genai_types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
                     f"{system}\n\n{prompt}",
                 ],
                 config=genai_types.GenerateContentConfig(temperature=0.1),
@@ -1577,13 +1610,13 @@ DOC_META_BE = {
 }
 
 
-async def _ocr_document(doc_type: str, raw_bytes: bytes) -> dict:
+async def _ocr_document(doc_type: str, raw_bytes: bytes, mime_type: str = "image/jpeg") -> dict:
     b64 = base64.b64encode(raw_bytes).decode("utf-8")
     meta = DOC_META_BE.get(doc_type)
     if not meta:
         raise HTTPException(400, "Unsupported doc_type")
     system, prompt, _, _ = meta
-    text = await _run_vision_ocr(system, prompt, b64, session_prefix=f"doc-{doc_type}")
+    text = await _run_vision_ocr(system, prompt, b64, session_prefix=f"doc-{doc_type}", mime_type=mime_type)
     parsed = _extract_json_block(text) or {}
     return parsed if isinstance(parsed, dict) else {}
 
@@ -1606,14 +1639,14 @@ async def upload_vehicle_document(
     if not await db.vehicles.find_one({"id": vid}):
         raise HTTPException(404, "Vehicle not found")
     ct = (file.content_type or "").lower()
-    if ct not in _ALLOWED_MIME:
-        raise HTTPException(400, "Only JPEG, PNG or WEBP images are allowed")
+    if ct not in _ALLOWED_MIME_DOCS:
+        raise HTTPException(400, "Only JPEG, PNG, WEBP or PDF documents are allowed")
     data = await file.read()
     if not data:
         raise HTTPException(400, "Empty file")
-    if len(data) > 8 * 1024 * 1024:
-        raise HTTPException(400, "File too large (max 8MB)")
-    ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[ct]
+    if len(data) > 15 * 1024 * 1024:
+        raise HTTPException(400, "File too large (max 15MB)")
+    ext = _DOC_EXT[ct]
     path = f"{APP_NAME}/vehicle-docs/{vid}/{doc_type}-{uuid.uuid4()}.{ext}"
     put_result = put_object(path, data, ct)
     stored_path = put_result.get("path", path)
@@ -1622,7 +1655,7 @@ async def upload_vehicle_document(
     parsed: dict = {}
     summary: Optional[str] = None
     try:
-        parsed = await _ocr_document(doc_type, data)
+        parsed = await _ocr_document(doc_type, data, mime_type=ct)
         summary = _to_str(parsed.pop("summary", None)) if isinstance(parsed, dict) else None
     except HTTPException as e:
         logger.warning("Document OCR failed (%s): %s", doc_type, e.detail)
