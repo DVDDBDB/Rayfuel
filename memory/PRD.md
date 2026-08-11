@@ -43,6 +43,14 @@ See `/app/memory/test_credentials.md`.
 - P2: Fuel price alerts (spike notifications)
 - P3: (done) PWA + offline receipt capture with sync
 
+## Iteration 15 (11 Aug 2026) — PUC support · Document history · Manual editing
+- ✅ **PUC as third doc type** — new OCR schema extracts certificate_number, registration_number, testing_center, fuel_type, issue_date, valid_upto, co_pct, hc_ppm, co2_pct, smoke_density, operator_name. Verified against a real Haryana PUC image: all 11 fields returned including CO 0.007%, HC 20 ppm, CO₂ 13.6%.
+- ✅ **Document history preserved** — no more auto-delete. Every upload is appended; the newest per doc_type is auto-tagged **ACTIVE**, older versions collapse behind a "Show history" toggle marked **ARCHIVED**. Perfect for year-over-year comparisons.
+- ✅ **Manual field editing** — each document card now has an Edit/Save/Cancel flow. Every OCR field (and the summary) is editable inline via `PATCH /api/documents/{doc_id}`. Save persists to Mongo and refreshes the display.
+- ✅ **Unified reminder loop** — `_run_document_reminders()` handles both insurance (`policy_end`) and PUC (`valid_upto`) with the same 30-days / alternate-day cadence. Reminder text auto-labels "Insurance" vs "PUC". Notification kind: `insurance_reminder` or `puc_reminder`.
+- ✅ **`GET /api/documents/expiring`** — combined feed for the Dashboard card. Legacy `/api/insurance/expiring` still returns insurance-only for older clients.
+- ✅ Dashboard card renamed to **DOCUMENT RENEWALS**; each row shows the correct icon (Shield for insurance, Leaf for PUC), subtitle (insurer or testing centre), and expiry countdown.
+
 ## Iteration 14 (11 Aug 2026) — Vehicle Documents (RC + Insurance) with AI OCR + push
 - ✅ **Vehicle Documents** — new `/api/vehicles/{vid}/documents/upload` accepts RC or Insurance images, calls Gemini vision with a doc-type-specific schema, saves parsed structured fields + a 2-3 line human summary. Latest-only per doc-type (replace on new upload).
   - RC fields extracted: registration_number, owner_name, chassis, engine, fuel_type, class, maker, model, colour, mfg year, registration_date, expiry_date, fitness_valid_upto

@@ -1509,11 +1509,11 @@ async def push_test(user: dict = Depends(get_current_user)):
     return {"ok": True}
 
 
-# ---------- Vehicle Documents (RC / Insurance) ----------
+# ---------- Vehicle Documents (RC / Insurance / PUC) ----------
 class DocumentOut(BaseModel):
     id: str
     vehicle_id: str
-    doc_type: Literal["rc", "insurance"]
+    doc_type: Literal["rc", "insurance", "puc"]
     file_path: Optional[str] = None
     file_type: Optional[str] = None
     ocr_summary: Optional[str] = None
@@ -1550,17 +1550,39 @@ INSURANCE_SCHEMA = (
     "Do not include commentary outside the JSON."
 )
 
+PUC_SCHEMA = (
+    "You are an OCR assistant for Indian Pollution Under Control (PUC) certificates. "
+    "Return ONLY a JSON object with these keys (use null if unknown): "
+    "certificate_number (PUC certificate serial, string), "
+    "registration_number (vehicle plate like GJ01AB1234, string), "
+    "testing_center (name and address of PUC testing centre, string), "
+    "fuel_type (Petrol|Diesel|CNG|EV|LPG), "
+    "issue_date (YYYY-MM-DD — the test / issue date), "
+    "valid_upto (YYYY-MM-DD — critical: expiry date of the PUC certificate), "
+    "co_pct (CO percentage as number if printed), "
+    "hc_ppm (HC in ppm as number if printed), "
+    "co2_pct (CO2 percentage as number if printed), "
+    "smoke_density (smoke density HSU or K value as number if printed), "
+    "operator_name (name of tester / operator, string), "
+    "summary (a 2-3 sentence human-readable summary noting the vehicle, testing center, and validity). "
+    "Do not include commentary outside the JSON."
+)
+
+
+# doc_type → (schema, prompt, expiry_field, reminder_kind)
+DOC_META_BE = {
+    "rc": (RC_SCHEMA, "Extract the required fields from this Vehicle Registration Certificate image.", None, None),
+    "insurance": (INSURANCE_SCHEMA, "Extract the required fields from this vehicle insurance policy image.", "policy_end", "insurance_reminder"),
+    "puc": (PUC_SCHEMA, "Extract the required fields from this Pollution Under Control (PUC) certificate image.", "valid_upto", "puc_reminder"),
+}
+
 
 async def _ocr_document(doc_type: str, raw_bytes: bytes) -> dict:
     b64 = base64.b64encode(raw_bytes).decode("utf-8")
-    if doc_type == "rc":
-        system = RC_SCHEMA
-        prompt = "Extract the required fields from this Vehicle Registration Certificate image."
-    elif doc_type == "insurance":
-        system = INSURANCE_SCHEMA
-        prompt = "Extract the required fields from this vehicle insurance policy image."
-    else:
+    meta = DOC_META_BE.get(doc_type)
+    if not meta:
         raise HTTPException(400, "Unsupported doc_type")
+    system, prompt, _, _ = meta
     text = await _run_vision_ocr(system, prompt, b64, session_prefix=f"doc-{doc_type}")
     parsed = _extract_json_block(text) or {}
     return parsed if isinstance(parsed, dict) else {}
@@ -1570,14 +1592,14 @@ async def _ocr_document(doc_type: str, raw_bytes: bytes) -> dict:
 async def list_vehicle_documents(vid: str, user: dict = Depends(get_current_user)):
     if not await db.vehicles.find_one({"id": vid}):
         raise HTTPException(404, "Vehicle not found")
-    docs = await db.vehicle_documents.find({"vehicle_id": vid}, {"_id": 0}).sort("uploaded_at", -1).to_list(50)
+    docs = await db.vehicle_documents.find({"vehicle_id": vid}, {"_id": 0}).sort("uploaded_at", -1).to_list(200)
     return docs
 
 
 @api.post("/vehicles/{vid}/documents/upload", response_model=DocumentOut)
 async def upload_vehicle_document(
     vid: str,
-    doc_type: Literal["rc", "insurance"],
+    doc_type: Literal["rc", "insurance", "puc"],
     file: UploadFile = File(...),
     user: dict = Depends(get_current_user),
 ):
@@ -1607,14 +1629,7 @@ async def upload_vehicle_document(
     except Exception as e:
         logger.warning("Document OCR failed (%s): %s", doc_type, e)
 
-    # Enforce "keep only latest" — delete any previous doc of the same type
-    prev = await db.vehicle_documents.find({"vehicle_id": vid, "doc_type": doc_type}, {"_id": 0}).to_list(20)
-    for p in prev:
-        try:
-            await db.vehicle_documents.delete_one({"id": p["id"]})
-        except Exception:
-            pass
-
+    # Keep full history — newest is treated as active by uploaded_at ordering.
     doc = {
         "id": str(uuid.uuid4()),
         "vehicle_id": vid,
@@ -1661,95 +1676,155 @@ async def delete_document(doc_id: str, user: dict = Depends(get_current_user)):
     return {"ok": True}
 
 
-async def _run_insurance_reminders() -> dict:
-    """For each vehicle with an insurance document, if the policy expires within
-    30 days AND we last reminded >= 2 days ago (or never), notify all admins +
-    the uploader with an in-app notification (+ web push)."""
+async def _run_document_reminders() -> dict:
+    """Iterate insurance + PUC documents. For each vehicle, use the LATEST document
+    of that type (by uploaded_at) — if its expiry field is within 30 days
+    and reminder_last_sent_at is either null or >= 2 days ago, notify all admins
+    plus the uploader with an in-app notification + web push."""
     today = datetime.now(timezone.utc).date()
-    docs = await db.vehicle_documents.find({"doc_type": "insurance"}, {"_id": 0}).to_list(500)
     admins = await db.users.find({"role": "admin", "status": "active"}, {"_id": 0}).to_list(200)
     admin_ids = [a["id"] for a in admins]
     reminded = 0
-    for d in docs:
-        fields = d.get("ocr_fields") or {}
-        pe = fields.get("policy_end") if isinstance(fields, dict) else None
-        if not pe:
+    checked = 0
+    for doc_type, (_, _, expiry_field, kind) in DOC_META_BE.items():
+        if not expiry_field:
             continue
-        try:
-            pe_date = datetime.fromisoformat(str(pe)[:10]).date()
-        except Exception:
-            continue
-        days_left = (pe_date - today).days
-        if days_left > 30 or days_left < -1:
-            continue
-        last = d.get("reminder_last_sent_at")
-        if last:
+        # Grab all vehicles that have at least one doc of this type
+        vehicle_ids = await db.vehicle_documents.distinct("vehicle_id", {"doc_type": doc_type})
+        for vid in vehicle_ids:
+            latest = await db.vehicle_documents.find_one(
+                {"vehicle_id": vid, "doc_type": doc_type},
+                sort=[("uploaded_at", -1)],
+            )
+            if not latest:
+                continue
+            checked += 1
+            fields = latest.get("ocr_fields") or {}
+            expiry_raw = fields.get(expiry_field) if isinstance(fields, dict) else None
+            if not expiry_raw:
+                continue
             try:
-                last_date = datetime.fromisoformat(str(last).replace("Z", "+00:00")).date()
-                if (today - last_date).days < 2:
-                    continue
+                expiry_date = datetime.fromisoformat(str(expiry_raw)[:10]).date()
             except Exception:
-                pass
-        veh = await db.vehicles.find_one({"id": d["vehicle_id"]}, {"_id": 0}) or {}
-        veh_label = veh.get("number") or veh.get("name") or "your vehicle"
-        if days_left >= 0:
-            title = f"Insurance renewal reminder — {veh_label}"
-            body = f"Policy expires in {days_left} day{'s' if days_left != 1 else ''} on {pe}."
-        else:
-            title = f"Insurance EXPIRED — {veh_label}"
-            body = f"Policy expired on {pe}. Please renew immediately."
-        recipients = set(admin_ids)
-        if d.get("uploaded_by"):
-            recipients.add(d["uploaded_by"])
-        for uid in recipients:
-            await _push_notification(uid, "insurance_reminder", title, body, link=f"/vehicles/{d['vehicle_id']}")
-        await db.vehicle_documents.update_one(
-            {"id": d["id"]},
-            {"$set": {"reminder_last_sent_at": iso(now_utc())}},
-        )
-        reminded += 1
-    return {"reminded": reminded, "checked": len(docs)}
+                continue
+            days_left = (expiry_date - today).days
+            if days_left > 30 or days_left < -1:
+                continue
+            last = latest.get("reminder_last_sent_at")
+            if last:
+                try:
+                    last_date = datetime.fromisoformat(str(last).replace("Z", "+00:00")).date()
+                    if (today - last_date).days < 2:
+                        continue
+                except Exception:
+                    pass
+            veh = await db.vehicles.find_one({"id": vid}, {"_id": 0}) or {}
+            veh_label = veh.get("number") or veh.get("name") or "your vehicle"
+            label = "Insurance" if doc_type == "insurance" else "PUC"
+            if days_left >= 0:
+                title = f"{label} renewal reminder — {veh_label}"
+                body = f"{label} expires in {days_left} day{'s' if days_left != 1 else ''} on {expiry_raw}."
+            else:
+                title = f"{label} EXPIRED — {veh_label}"
+                body = f"{label} expired on {expiry_raw}. Please renew immediately."
+            recipients = set(admin_ids)
+            if latest.get("uploaded_by"):
+                recipients.add(latest["uploaded_by"])
+            for uid in recipients:
+                await _push_notification(uid, kind, title, body, link=f"/vehicles/{vid}")
+            await db.vehicle_documents.update_one(
+                {"id": latest["id"]},
+                {"$set": {"reminder_last_sent_at": iso(now_utc())}},
+            )
+            reminded += 1
+    return {"reminded": reminded, "checked": checked}
+
+
+# Backwards-compat alias for the older endpoint name
+async def _run_insurance_reminders() -> dict:
+    return await _run_document_reminders()
 
 
 @api.post("/insurance/reminders/run")
 async def run_insurance_reminders_now(user: dict = Depends(get_current_user)):
     if user["role"] != "admin":
         raise HTTPException(403, "Admin only")
-    return await _run_insurance_reminders()
+    return await _run_document_reminders()
 
 
-@api.get("/insurance/expiring")
-async def insurance_expiring(user: dict = Depends(get_current_user)):
-    """Return latest insurance docs with policy_end within 60 days (past or future)."""
+@api.post("/documents/reminders/run")
+async def run_document_reminders_now(user: dict = Depends(get_current_user)):
+    if user["role"] != "admin":
+        raise HTTPException(403, "Admin only")
+    return await _run_document_reminders()
+
+
+@api.get("/documents/expiring")
+async def documents_expiring(user: dict = Depends(get_current_user)):
+    """Return latest insurance + PUC docs whose expiry is within 60 days (past or future)."""
     today = datetime.now(timezone.utc).date()
-    docs = await db.vehicle_documents.find({"doc_type": "insurance"}, {"_id": 0}).to_list(500)
     out = []
-    for d in docs:
-        fields = d.get("ocr_fields") or {}
-        pe = fields.get("policy_end") if isinstance(fields, dict) else None
-        if not pe:
+    for doc_type, (_, _, expiry_field, _) in DOC_META_BE.items():
+        if not expiry_field:
             continue
-        try:
-            pe_date = datetime.fromisoformat(str(pe)[:10]).date()
-        except Exception:
-            continue
-        days_left = (pe_date - today).days
-        if days_left > 60:
-            continue
-        veh = await db.vehicles.find_one({"id": d["vehicle_id"]}, {"_id": 0}) or {}
-        out.append({
-            "document_id": d["id"],
-            "vehicle_id": d["vehicle_id"],
-            "vehicle_number": veh.get("number"),
-            "vehicle_name": veh.get("name"),
-            "policy_end": pe,
-            "days_left": days_left,
-            "insurer": fields.get("insurer"),
-            "policy_number": fields.get("policy_number"),
-        })
-    # Sort by days_left ascending (most urgent first)
+        vehicle_ids = await db.vehicle_documents.distinct("vehicle_id", {"doc_type": doc_type})
+        for vid in vehicle_ids:
+            d = await db.vehicle_documents.find_one(
+                {"vehicle_id": vid, "doc_type": doc_type},
+                sort=[("uploaded_at", -1)],
+            )
+            if not d:
+                continue
+            fields = d.get("ocr_fields") or {}
+            expiry_raw = fields.get(expiry_field) if isinstance(fields, dict) else None
+            if not expiry_raw:
+                continue
+            try:
+                expiry_date = datetime.fromisoformat(str(expiry_raw)[:10]).date()
+            except Exception:
+                continue
+            days_left = (expiry_date - today).days
+            if days_left > 60:
+                continue
+            veh = await db.vehicles.find_one({"id": vid}, {"_id": 0}) or {}
+            out.append({
+                "document_id": d["id"],
+                "doc_type": doc_type,
+                "vehicle_id": vid,
+                "vehicle_number": veh.get("number"),
+                "vehicle_name": veh.get("name"),
+                "expiry_field": expiry_field,
+                "expiry_date": expiry_raw,
+                "days_left": days_left,
+                # Type-specific extras for pretty rendering
+                "insurer": fields.get("insurer") if doc_type == "insurance" else None,
+                "policy_number": fields.get("policy_number") if doc_type == "insurance" else None,
+                "testing_center": fields.get("testing_center") if doc_type == "puc" else None,
+                "certificate_number": fields.get("certificate_number") if doc_type == "puc" else None,
+            })
     out.sort(key=lambda x: x["days_left"])
     return out
+
+
+# Legacy endpoint kept for older client versions
+@api.get("/insurance/expiring")
+async def insurance_expiring(user: dict = Depends(get_current_user)):
+    all_docs = await documents_expiring(user)
+    # Return in the old shape for insurance-only consumers
+    return [
+        {
+            "document_id": d["document_id"],
+            "vehicle_id": d["vehicle_id"],
+            "vehicle_number": d["vehicle_number"],
+            "vehicle_name": d["vehicle_name"],
+            "policy_end": d["expiry_date"],
+            "days_left": d["days_left"],
+            "insurer": d.get("insurer"),
+            "policy_number": d.get("policy_number"),
+        }
+        for d in all_docs
+        if d["doc_type"] == "insurance"
+    ]
 
 
 # ---------- Service Logs (quick log of routine service or repair) ----------
@@ -2346,15 +2421,15 @@ async def on_start():
             await asyncio.sleep(24 * 3600)
     asyncio.create_task(_daily_sync_loop())
 
-    # kick off insurance reminder loop — checks daily; alerts on alternate days
-    # for insurance whose policy_end is within 30 days
+    # kick off document renewal reminder loop — checks daily; alerts on alternate
+    # days for insurance and PUC documents whose expiry is within 30 days
     async def _insurance_reminder_loop():
         await asyncio.sleep(90)  # small delay after boot
         while True:
             try:
-                await _run_insurance_reminders()
+                await _run_document_reminders()
             except Exception as e:
-                logger.warning("Insurance reminder run failed: %s", e)
+                logger.warning("Document reminder run failed: %s", e)
             await asyncio.sleep(24 * 3600)
     asyncio.create_task(_insurance_reminder_loop())
     # seed admin
