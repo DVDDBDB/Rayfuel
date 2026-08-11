@@ -881,8 +881,13 @@ async def get_file(
         if ref:
             ref_type = ref.get("bill_type")
     if not ref:
+        doc = await db.vehicle_documents.find_one({"file_path": path})
+        if doc:
+            ref = doc
+            ref_type = doc.get("file_type")
+    if not ref:
         raise HTTPException(404, "File not found")
-    if user["role"] != "admin" and ref.get("user_id") != user["id"]:
+    if user["role"] != "admin" and ref.get("user_id") is not None and ref.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
     content, content_type = get_object(path)
     return Response(content=content, media_type=ref_type or content_type)
@@ -1047,6 +1052,41 @@ class ServiceRequestUpdate(BaseModel):
     admin_note: Optional[str] = None
 
 
+async def _send_web_push(user_id: str, payload: dict) -> None:
+    """Fire-and-forget web push to all of the user's active subscriptions."""
+    priv = os.environ.get("VAPID_PRIVATE_KEY", "").strip()
+    if not priv:
+        return
+    contact = os.environ.get("VAPID_CONTACT", "mailto:admin@fueltrack.app").strip()
+    try:
+        from pywebpush import webpush, WebPushException
+    except Exception:
+        return
+    try:
+        subs = await db.push_subscriptions.find({"user_id": user_id}, {"_id": 0}).to_list(50)
+    except Exception:
+        subs = []
+    for sub in subs:
+        try:
+            await asyncio.to_thread(
+                webpush,
+                subscription_info=sub["subscription"],
+                data=json.dumps(payload),
+                vapid_private_key=priv,
+                vapid_claims={"sub": contact},
+            )
+        except Exception as e:
+            # Clean up expired/invalid subscriptions
+            status = getattr(e, "response", None)
+            code = getattr(status, "status_code", None) if status else None
+            if code in (404, 410):
+                try:
+                    await db.push_subscriptions.delete_one({"endpoint": sub.get("endpoint")})
+                except Exception:
+                    pass
+            logger.warning("web push failed for user %s: %s", user_id, e)
+
+
 async def _push_notification(user_id: str, kind: str, title: str, body: str, link: Optional[str] = None):
     try:
         await db.notifications.insert_one({
@@ -1061,6 +1101,11 @@ async def _push_notification(user_id: str, kind: str, title: str, body: str, lin
         })
     except Exception as e:
         logger.warning("notification insert failed: %s", e)
+    # Fire web push (best-effort, non-blocking)
+    try:
+        asyncio.create_task(_send_web_push(user_id, {"title": title, "body": body, "link": link, "kind": kind}))
+    except Exception as e:
+        logger.warning("web push dispatch failed: %s", e)
 
 
 @api.post("/service-requests")
@@ -1409,6 +1454,302 @@ async def read_notification(nid: str, user: dict = Depends(get_current_user)):
 async def read_all_notifications(user: dict = Depends(get_current_user)):
     await db.notifications.update_many({"user_id": user["id"], "read": False}, {"$set": {"read": True}})
     return {"ok": True}
+
+
+# ---------- Web Push Subscriptions ----------
+class PushSubscriptionIn(BaseModel):
+    endpoint: str
+    keys: dict
+
+
+@api.get("/push/vapid-public-key")
+async def push_vapid_public_key():
+    pub = os.environ.get("VAPID_PUBLIC_KEY", "").strip()
+    if not pub:
+        raise HTTPException(503, "Web push not configured")
+    return {"key": pub}
+
+
+@api.post("/push/subscribe")
+async def push_subscribe(data: PushSubscriptionIn, user: dict = Depends(get_current_user)):
+    if not data.endpoint or not data.keys:
+        raise HTTPException(400, "Invalid subscription payload")
+    doc = {
+        "user_id": user["id"],
+        "endpoint": data.endpoint,
+        "subscription": {"endpoint": data.endpoint, "keys": data.keys},
+        "created_at": iso(now_utc()),
+    }
+    await db.push_subscriptions.update_one(
+        {"endpoint": data.endpoint},
+        {"$set": doc},
+        upsert=True,
+    )
+    return {"ok": True}
+
+
+@api.post("/push/unsubscribe")
+async def push_unsubscribe(data: dict = Body(...), user: dict = Depends(get_current_user)):
+    endpoint = (data or {}).get("endpoint")
+    if not endpoint:
+        raise HTTPException(400, "endpoint required")
+    await db.push_subscriptions.delete_one({"endpoint": endpoint, "user_id": user["id"]})
+    return {"ok": True}
+
+
+@api.post("/push/test")
+async def push_test(user: dict = Depends(get_current_user)):
+    await _push_notification(
+        user["id"],
+        "test",
+        "FuelTrack push test",
+        "If you see this notification, browser push is working correctly.",
+        link="/",
+    )
+    return {"ok": True}
+
+
+# ---------- Vehicle Documents (RC / Insurance) ----------
+class DocumentOut(BaseModel):
+    id: str
+    vehicle_id: str
+    doc_type: Literal["rc", "insurance"]
+    file_path: Optional[str] = None
+    file_type: Optional[str] = None
+    ocr_summary: Optional[str] = None
+    ocr_fields: Optional[dict] = None
+    uploaded_by: Optional[str] = None
+    uploaded_at: Optional[str] = None
+    reminder_last_sent_at: Optional[str] = None
+
+
+RC_SCHEMA = (
+    "You are an OCR assistant for Indian Vehicle Registration Certificates (RC). "
+    "Return ONLY a JSON object with these keys (use null if unknown): "
+    "registration_number (Indian plate, uppercased string like GJ01AB1234), "
+    "owner_name (string), chassis_number (string), engine_number (string), "
+    "fuel_type (Petrol|Diesel|CNG|EV|CNG+Petrol|Hybrid), "
+    "vehicle_class (string), maker (string), model (string), colour (string), "
+    "manufacture_year (integer YYYY), registration_date (YYYY-MM-DD), "
+    "expiry_date (YYYY-MM-DD), fitness_valid_upto (YYYY-MM-DD), "
+    "summary (a 2-3 sentence human-readable summary of the RC). "
+    "Do not include commentary outside the JSON."
+)
+
+INSURANCE_SCHEMA = (
+    "You are an OCR assistant for Indian vehicle insurance policy documents. "
+    "Return ONLY a JSON object with these keys (use null if unknown): "
+    "policy_number (string), insurer (insurance company name, string), "
+    "insured_name (policy holder name, string), "
+    "registration_number (vehicle plate, string), "
+    "policy_start (YYYY-MM-DD), policy_end (YYYY-MM-DD), "
+    "premium (number in INR, no currency or commas), "
+    "coverage_type (Comprehensive|Third-party|Own-damage|Other), "
+    "idv (insured declared value in INR, number), "
+    "summary (a 2-3 sentence human-readable summary including insurer, coverage type, key dates and premium). "
+    "Do not include commentary outside the JSON."
+)
+
+
+async def _ocr_document(doc_type: str, raw_bytes: bytes) -> dict:
+    b64 = base64.b64encode(raw_bytes).decode("utf-8")
+    if doc_type == "rc":
+        system = RC_SCHEMA
+        prompt = "Extract the required fields from this Vehicle Registration Certificate image."
+    elif doc_type == "insurance":
+        system = INSURANCE_SCHEMA
+        prompt = "Extract the required fields from this vehicle insurance policy image."
+    else:
+        raise HTTPException(400, "Unsupported doc_type")
+    text = await _run_vision_ocr(system, prompt, b64, session_prefix=f"doc-{doc_type}")
+    parsed = _extract_json_block(text) or {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+@api.get("/vehicles/{vid}/documents", response_model=List[DocumentOut])
+async def list_vehicle_documents(vid: str, user: dict = Depends(get_current_user)):
+    if not await db.vehicles.find_one({"id": vid}):
+        raise HTTPException(404, "Vehicle not found")
+    docs = await db.vehicle_documents.find({"vehicle_id": vid}, {"_id": 0}).sort("uploaded_at", -1).to_list(50)
+    return docs
+
+
+@api.post("/vehicles/{vid}/documents/upload", response_model=DocumentOut)
+async def upload_vehicle_document(
+    vid: str,
+    doc_type: Literal["rc", "insurance"],
+    file: UploadFile = File(...),
+    user: dict = Depends(get_current_user),
+):
+    if not await db.vehicles.find_one({"id": vid}):
+        raise HTTPException(404, "Vehicle not found")
+    ct = (file.content_type or "").lower()
+    if ct not in _ALLOWED_MIME:
+        raise HTTPException(400, "Only JPEG, PNG or WEBP images are allowed")
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "Empty file")
+    if len(data) > 8 * 1024 * 1024:
+        raise HTTPException(400, "File too large (max 8MB)")
+    ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[ct]
+    path = f"{APP_NAME}/vehicle-docs/{vid}/{doc_type}-{uuid.uuid4()}.{ext}"
+    put_result = put_object(path, data, ct)
+    stored_path = put_result.get("path", path)
+
+    # Run OCR (best-effort — document is saved even if OCR fails)
+    parsed: dict = {}
+    summary: Optional[str] = None
+    try:
+        parsed = await _ocr_document(doc_type, data)
+        summary = _to_str(parsed.pop("summary", None)) if isinstance(parsed, dict) else None
+    except HTTPException as e:
+        logger.warning("Document OCR failed (%s): %s", doc_type, e.detail)
+    except Exception as e:
+        logger.warning("Document OCR failed (%s): %s", doc_type, e)
+
+    # Enforce "keep only latest" — delete any previous doc of the same type
+    prev = await db.vehicle_documents.find({"vehicle_id": vid, "doc_type": doc_type}, {"_id": 0}).to_list(20)
+    for p in prev:
+        try:
+            await db.vehicle_documents.delete_one({"id": p["id"]})
+        except Exception:
+            pass
+
+    doc = {
+        "id": str(uuid.uuid4()),
+        "vehicle_id": vid,
+        "doc_type": doc_type,
+        "file_path": stored_path,
+        "file_type": ct,
+        "ocr_summary": summary,
+        "ocr_fields": parsed,
+        "uploaded_by": user["id"],
+        "uploaded_at": iso(now_utc()),
+        "reminder_last_sent_at": None,
+    }
+    await db.vehicle_documents.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+class DocumentUpdate(BaseModel):
+    ocr_fields: Optional[dict] = None
+    ocr_summary: Optional[str] = None
+
+
+@api.patch("/documents/{doc_id}", response_model=DocumentOut)
+async def update_document(doc_id: str, data: DocumentUpdate, user: dict = Depends(get_current_user)):
+    doc = await db.vehicle_documents.find_one({"id": doc_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Document not found")
+    upd: dict = {}
+    if data.ocr_fields is not None:
+        upd["ocr_fields"] = data.ocr_fields
+    if data.ocr_summary is not None:
+        upd["ocr_summary"] = data.ocr_summary
+    if upd:
+        await db.vehicle_documents.update_one({"id": doc_id}, {"$set": upd})
+    return {**doc, **upd}
+
+
+@api.delete("/documents/{doc_id}")
+async def delete_document(doc_id: str, user: dict = Depends(get_current_user)):
+    doc = await db.vehicle_documents.find_one({"id": doc_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Document not found")
+    await db.vehicle_documents.delete_one({"id": doc_id})
+    return {"ok": True}
+
+
+async def _run_insurance_reminders() -> dict:
+    """For each vehicle with an insurance document, if the policy expires within
+    30 days AND we last reminded >= 2 days ago (or never), notify all admins +
+    the uploader with an in-app notification (+ web push)."""
+    today = datetime.now(timezone.utc).date()
+    docs = await db.vehicle_documents.find({"doc_type": "insurance"}, {"_id": 0}).to_list(500)
+    admins = await db.users.find({"role": "admin", "status": "active"}, {"_id": 0}).to_list(200)
+    admin_ids = [a["id"] for a in admins]
+    reminded = 0
+    for d in docs:
+        fields = d.get("ocr_fields") or {}
+        pe = fields.get("policy_end") if isinstance(fields, dict) else None
+        if not pe:
+            continue
+        try:
+            pe_date = datetime.fromisoformat(str(pe)[:10]).date()
+        except Exception:
+            continue
+        days_left = (pe_date - today).days
+        if days_left > 30 or days_left < -1:
+            continue
+        last = d.get("reminder_last_sent_at")
+        if last:
+            try:
+                last_date = datetime.fromisoformat(str(last).replace("Z", "+00:00")).date()
+                if (today - last_date).days < 2:
+                    continue
+            except Exception:
+                pass
+        veh = await db.vehicles.find_one({"id": d["vehicle_id"]}, {"_id": 0}) or {}
+        veh_label = veh.get("number") or veh.get("name") or "your vehicle"
+        if days_left >= 0:
+            title = f"Insurance renewal reminder — {veh_label}"
+            body = f"Policy expires in {days_left} day{'s' if days_left != 1 else ''} on {pe}."
+        else:
+            title = f"Insurance EXPIRED — {veh_label}"
+            body = f"Policy expired on {pe}. Please renew immediately."
+        recipients = set(admin_ids)
+        if d.get("uploaded_by"):
+            recipients.add(d["uploaded_by"])
+        for uid in recipients:
+            await _push_notification(uid, "insurance_reminder", title, body, link=f"/vehicles/{d['vehicle_id']}")
+        await db.vehicle_documents.update_one(
+            {"id": d["id"]},
+            {"$set": {"reminder_last_sent_at": iso(now_utc())}},
+        )
+        reminded += 1
+    return {"reminded": reminded, "checked": len(docs)}
+
+
+@api.post("/insurance/reminders/run")
+async def run_insurance_reminders_now(user: dict = Depends(get_current_user)):
+    if user["role"] != "admin":
+        raise HTTPException(403, "Admin only")
+    return await _run_insurance_reminders()
+
+
+@api.get("/insurance/expiring")
+async def insurance_expiring(user: dict = Depends(get_current_user)):
+    """Return latest insurance docs with policy_end within 60 days (past or future)."""
+    today = datetime.now(timezone.utc).date()
+    docs = await db.vehicle_documents.find({"doc_type": "insurance"}, {"_id": 0}).to_list(500)
+    out = []
+    for d in docs:
+        fields = d.get("ocr_fields") or {}
+        pe = fields.get("policy_end") if isinstance(fields, dict) else None
+        if not pe:
+            continue
+        try:
+            pe_date = datetime.fromisoformat(str(pe)[:10]).date()
+        except Exception:
+            continue
+        days_left = (pe_date - today).days
+        if days_left > 60:
+            continue
+        veh = await db.vehicles.find_one({"id": d["vehicle_id"]}, {"_id": 0}) or {}
+        out.append({
+            "document_id": d["id"],
+            "vehicle_id": d["vehicle_id"],
+            "vehicle_number": veh.get("number"),
+            "vehicle_name": veh.get("name"),
+            "policy_end": pe,
+            "days_left": days_left,
+            "insurer": fields.get("insurer"),
+            "policy_number": fields.get("policy_number"),
+        })
+    # Sort by days_left ascending (most urgent first)
+    out.sort(key=lambda x: x["days_left"])
+    return out
 
 
 # ---------- Service Logs (quick log of routine service or repair) ----------
@@ -1971,6 +2312,10 @@ async def on_start():
     await db.service_logs.create_index("id", unique=True)
     await db.service_logs.create_index([("vehicle_id", 1), ("date", -1)])
     await db.service_logs.create_index([("vehicle_id", 1), ("kind", 1), ("odometer", 1)])
+    await db.vehicle_documents.create_index("id", unique=True)
+    await db.vehicle_documents.create_index([("vehicle_id", 1), ("doc_type", 1)])
+    await db.push_subscriptions.create_index("endpoint", unique=True)
+    await db.push_subscriptions.create_index("user_id")
     # seed default fuel prices
     if not await db.settings.find_one({"key": "fuel_prices"}):
         await db.settings.insert_one({
@@ -2000,6 +2345,18 @@ async def on_start():
                 logger.warning("Daily fuel sync failed: %s", e)
             await asyncio.sleep(24 * 3600)
     asyncio.create_task(_daily_sync_loop())
+
+    # kick off insurance reminder loop — checks daily; alerts on alternate days
+    # for insurance whose policy_end is within 30 days
+    async def _insurance_reminder_loop():
+        await asyncio.sleep(90)  # small delay after boot
+        while True:
+            try:
+                await _run_insurance_reminders()
+            except Exception as e:
+                logger.warning("Insurance reminder run failed: %s", e)
+            await asyncio.sleep(24 * 3600)
+    asyncio.create_task(_insurance_reminder_loop())
     # seed admin
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@fueltrack.app").lower()
     admin_pw = os.environ.get("ADMIN_PASSWORD", "admin123")

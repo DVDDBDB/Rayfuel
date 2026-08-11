@@ -9,6 +9,7 @@ import { ArrowLeft, Download, Fuel, Gauge, TrendingUp, Trash2, Plus, Car, Wrench
 import { toast } from "sonner";
 import ReceiptViewer, { ReceiptEmpty } from "@/components/ReceiptViewer";
 import DateRangePicker, { useDateRange } from "@/components/DateRangePicker";
+import VehicleDocuments from "@/components/VehicleDocuments";
 
 const INR = (n) => `₹${(n ?? 0).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
 
@@ -188,9 +189,11 @@ export default function VehicleDetail() {
         <Stat label="TCO / KM" value={serviceSummary?.tco_per_km ? `₹${serviceSummary.tco_per_km}` : "—"} icon={<TrendingUp size={14} />} testid="stat-tco-per-km" accent />
       </div>
 
+      {/* RC + Insurance documents (AI-scanned) */}
+      <VehicleDocuments vehicleId={id} />
+
       {/* Routine analysis */}
-      {routine && routine.count > 0 && (
-        <div className="ft-card p-6" data-testid="routine-analysis-card">
+      {routine && routine.count > 0 && (        <div className="ft-card p-6" data-testid="routine-analysis-card">
           <div className="flex items-center justify-between flex-wrap gap-3">
             <div>
               <p className="ft-overline flex items-center gap-2"><Clock size={12} className="text-[#FF5A1F]" /> ROUTINE SERVICE CADENCE</p>

@@ -5,6 +5,7 @@ import {
   LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, CartesianGrid,
 } from "recharts";
 import { ArrowUpRight, Fuel, TrendingDown, TrendingUp, Car, Plus, AlertTriangle, Sparkles, Award, MapPin, Wrench } from "lucide-react";
+import InsuranceExpiringCard from "@/components/InsuranceExpiringCard";
 
 const INR = (n) => `₹${(n ?? 0).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
 
@@ -106,6 +107,9 @@ export default function Dashboard() {
 
       {/* Weekly recap */}
       {recap && !recap.empty && <WeeklyRecap recap={recap} />}
+
+      {/* Insurance expiring alerts (renders only if any policy is <= 30 days) */}
+      <InsuranceExpiringCard />
 
       {/* Service reminders */}
       {reminders.filter((r) => r.status !== "ok").length > 0 && (

@@ -1,5 +1,5 @@
 /* FuelTrack Service Worker — minimal offline shell caching */
-const CACHE = "fueltrack-shell-v1";
+const CACHE = "fueltrack-shell-v2";
 const SHELL = ["/", "/index.html", "/manifest.json"];
 
 self.addEventListener("install", (event) => {
@@ -52,6 +52,43 @@ self.addEventListener("fetch", (event) => {
           return res;
         })
         .catch(() => cached);
+    })
+  );
+});
+
+// Web push handler — shows a notification with title/body from the payload
+self.addEventListener("push", (event) => {
+  let data = {};
+  try {
+    data = event.data ? event.data.json() : {};
+  } catch (e) {
+    try { data = { body: event.data && event.data.text() }; } catch (_) { data = {}; }
+  }
+  const title = data.title || "FuelTrack";
+  const options = {
+    body: data.body || "",
+    icon: "/icon-192.png",
+    badge: "/icon-192.png",
+    data: { link: data.link || "/", kind: data.kind || "general" },
+    tag: data.kind || "fueltrack-notify",
+    renotify: true,
+  };
+  event.waitUntil(self.registration.showNotification(title, options));
+});
+
+// Click a notification → focus/open the app at the target link
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const link = (event.notification.data && event.notification.data.link) || "/";
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((wins) => {
+      for (const w of wins) {
+        if ("focus" in w) {
+          try { w.navigate(link); } catch (_) {}
+          return w.focus();
+        }
+      }
+      if (self.clients.openWindow) return self.clients.openWindow(link);
     })
   );
 });

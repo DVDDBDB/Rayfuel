@@ -43,6 +43,16 @@ See `/app/memory/test_credentials.md`.
 - P2: Fuel price alerts (spike notifications)
 - P3: (done) PWA + offline receipt capture with sync
 
+## Iteration 14 (11 Aug 2026) — Vehicle Documents (RC + Insurance) with AI OCR + push
+- ✅ **Vehicle Documents** — new `/api/vehicles/{vid}/documents/upload` accepts RC or Insurance images, calls Gemini vision with a doc-type-specific schema, saves parsed structured fields + a 2-3 line human summary. Latest-only per doc-type (replace on new upload).
+  - RC fields extracted: registration_number, owner_name, chassis, engine, fuel_type, class, maker, model, colour, mfg year, registration_date, expiry_date, fitness_valid_upto
+  - Insurance fields extracted: policy_number, insurer, insured_name, registration_number, policy_start, policy_end, premium, coverage_type, idv
+- ✅ **Insurance renewal reminders** — daily background task; every 2 days within a 30-day window before `policy_end` (and up to 1 day after) it inserts an in-app notification + web push. `reminder_last_sent_at` prevents duplicate alerts.
+- ✅ **Dashboard `Insurance Attention` card** — renders when any policy is <=30 days or expired.
+- ✅ **Browser push notifications (VAPID)** — new endpoints `/api/push/vapid-public-key`, `/api/push/subscribe`, `/api/push/unsubscribe`, `/api/push/test`. Service worker gains `push` + `notificationclick` handlers. Settings → Account → **Push Alerts** panel lets users enable / test / disable.
+- ✅ Verified end-to-end via Playwright + real Gemini call: RC upload extracted 13 fields for a Honda CB Shine RC image. Reminder loop notified admin: *"Insurance renewal reminder — SR10-549CC · Policy expires in 15 days on 2026-08-26."*
+- ⚙️ Added env: `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_CONTACT`. Added deps: `pywebpush`, `py-vapid`, `http-ece`.
+
 ## Iteration 13 (10 Aug 2026) — Portable storage + bottom tab bar
 - ✅ **Bottom Tab Bar (mobile)** — Replaced hamburger with a fixed 5-tab bottom nav (Home · Refuels · **[+]** center FAB · Reports · More). Center FAB is elevated in orange for one-thumb refuel logging. "More" opens a bottom sheet with Service, Vehicles (admin), Settings, Sign out. Respects `env(safe-area-inset-bottom)` for iOS notch.
 - ✅ **Pluggable object storage** — Refactored `put_object`/`get_object` in `server.py` to support three backends via `STORAGE_BACKEND` env var:

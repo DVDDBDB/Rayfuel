@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import { api, formatApiError } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import {
-  Users, KeyRound, UserPlus, Shield, ShieldOff, Trash2, Check, X, Loader2, RefreshCw, Mail, Lock, Fuel,
+  Users, KeyRound, UserPlus, Shield, ShieldOff, Trash2, Check, X, Loader2, RefreshCw, Mail, Lock, Fuel, Bell, BellOff, Send,
 } from "lucide-react";
 import { toast } from "sonner";
+import { isPushSupported, pushPermission, subscribeToPush, unsubscribeFromPush, sendTestPush, hasActiveSubscription } from "@/lib/push";
 
 export default function Settings() {
   const { user } = useAuth();
@@ -111,6 +112,97 @@ function AccountPanel() {
           {saving ? <Loader2 size={16} className="animate-spin" /> : <Lock size={16} />} Update Password
         </button>
       </form>
+      <div className="md:col-span-3">
+        <PushNotificationsPanel />
+      </div>
+    </div>
+  );
+}
+
+function PushNotificationsPanel() {
+  const [supported] = useState(isPushSupported());
+  const [perm, setPerm] = useState(pushPermission());
+  const [subscribed, setSubscribed] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!supported) return;
+    hasActiveSubscription().then(setSubscribed);
+  }, [supported]);
+
+  const enable = async () => {
+    setBusy(true);
+    const ok = await subscribeToPush();
+    if (ok) { setSubscribed(true); setPerm("granted"); }
+    setBusy(false);
+  };
+  const disable = async () => {
+    setBusy(true);
+    const ok = await unsubscribeFromPush();
+    if (ok) setSubscribed(false);
+    setBusy(false);
+  };
+  const testIt = async () => {
+    setBusy(true);
+    await sendTestPush();
+    setBusy(false);
+  };
+
+  return (
+    <div className="ft-card p-6" data-testid="push-panel">
+      <div className="flex items-start justify-between flex-wrap gap-4">
+        <div>
+          <p className="ft-overline">BROWSER NOTIFICATIONS</p>
+          <h3 className="font-display text-2xl font-bold tracking-tight mt-1">Push Alerts</h3>
+          <p className="text-sm text-[#A3A3A3] mt-2 max-w-xl">
+            Get insurance renewal reminders (every 2 days, starting 30 days before expiry) and service alerts as
+            native browser/mobile notifications — even when FuelTrack is closed.
+          </p>
+        </div>
+        <div className="flex flex-col items-end gap-1 text-xs">
+          <span className="font-mono text-[#737373]">Support: {supported ? "yes" : "no"}</span>
+          <span className="font-mono text-[#737373]">Permission: {perm}</span>
+          <span className={`font-mono ${subscribed ? "text-emerald-400" : "text-[#737373]"}`}>
+            Subscription: {subscribed ? "active" : "inactive"}
+          </span>
+        </div>
+      </div>
+      <div className="mt-5 flex flex-wrap gap-2">
+        {!subscribed ? (
+          <button
+            onClick={enable}
+            disabled={!supported || busy}
+            className="bg-[#FF5A1F] text-black px-5 py-3 font-bold inline-flex items-center gap-2 hover:bg-[#E04F1A] transition-colors duration-200 disabled:opacity-60"
+            data-testid="push-enable"
+          >
+            {busy ? <Loader2 size={16} className="animate-spin" /> : <Bell size={16} />} Enable Notifications
+          </button>
+        ) : (
+          <>
+            <button
+              onClick={testIt}
+              disabled={busy}
+              className="border border-[#262626] px-5 py-3 font-semibold hover:bg-[#1A1A1A] hover:border-[#FF5A1F]/50 transition-colors inline-flex items-center gap-2 disabled:opacity-60"
+              data-testid="push-test"
+            >
+              <Send size={14} /> Send Test
+            </button>
+            <button
+              onClick={disable}
+              disabled={busy}
+              className="border border-[#262626] px-5 py-3 font-semibold text-[#A3A3A3] hover:text-red-400 hover:border-red-500/50 transition-colors inline-flex items-center gap-2 disabled:opacity-60"
+              data-testid="push-disable"
+            >
+              <BellOff size={14} /> Turn Off
+            </button>
+          </>
+        )}
+      </div>
+      {perm === "denied" && (
+        <p className="text-xs text-red-400 mt-3">
+          Notifications are blocked in your browser. Enable them from the site settings (lock icon in the address bar) and reload.
+        </p>
+      )}
     </div>
   );
 }
