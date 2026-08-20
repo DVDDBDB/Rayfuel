@@ -42,6 +42,20 @@ export function AuthProvider({ children }) {
     return data;
   };
 
+  const signup = async (payload) => {
+    const { data } = await api.post("/auth/signup", payload);
+    localStorage.setItem("ft_token", data.token);
+    setUser(data.user);
+    return data;
+  };
+
+  const acceptInvite = async (payload) => {
+    const { data } = await api.post("/invitations/accept", payload);
+    localStorage.setItem("ft_token", data.token);
+    setUser(data.user);
+    return data;
+  };
+
   const logout = async () => {
     try {
       await api.post("/auth/logout");
@@ -53,7 +67,7 @@ export function AuthProvider({ children }) {
   };
 
   return (
-    <AuthCtx.Provider value={{ user, login, register, logout, formatApiError }}>
+    <AuthCtx.Provider value={{ user, login, register, signup, acceptInvite, logout, formatApiError }}>
       {children}
     </AuthCtx.Provider>
   );

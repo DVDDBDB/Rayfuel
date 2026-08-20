@@ -39,7 +39,7 @@ const sheetRowClass = ({ isActive }) =>
 export default function Layout({ children }) {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
-  const isAdmin = user && user.role === "admin";
+  const isAdmin = !!(user && user.is_admin);
   const [moreOpen, setMoreOpen] = useState(false);
   const closeMore = () => setMoreOpen(false);
 

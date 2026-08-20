@@ -24,7 +24,7 @@ const STATUS_STYLES = {
 
 export default function Service() {
   const { user } = useAuth();
-  const isAdmin = user?.role === "admin";
+  const isAdmin = !!(user?.is_admin);
   const [tab, setTab] = useState("requests");
   const [vehicles, setVehicles] = useState([]);
 

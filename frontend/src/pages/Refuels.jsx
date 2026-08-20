@@ -10,7 +10,7 @@ import DateRangePicker, { useDateRange } from "@/components/DateRangePicker";
 
 export default function Refuels() {
   const { user } = useAuth();
-  const isAdmin = user && user.role === "admin";
+  const isAdmin = !!(user && user.is_admin);
   const [refuels, setRefuels] = useState([]);
   const [vehicles, setVehicles] = useState([]);
   const [vehicleId, setVehicleId] = useState("");

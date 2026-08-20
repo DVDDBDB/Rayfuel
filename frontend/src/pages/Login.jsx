@@ -116,7 +116,7 @@ export default function Login() {
 
           <p className="mt-6 text-[#A3A3A3] text-sm">
             No account?{" "}
-            <Link to="/register" className="text-[#FF5A1F] hover:underline" data-testid="link-register">
+            <Link to="/signup" className="text-[#FF5A1F] hover:underline" data-testid="link-signup">
               Create one
             </Link>
             <span className="mx-2 text-[#404040]">·</span>

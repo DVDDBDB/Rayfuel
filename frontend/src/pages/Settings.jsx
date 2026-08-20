@@ -2,15 +2,17 @@ import { useEffect, useState } from "react";
 import { api, formatApiError } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import {
-  Users, KeyRound, UserPlus, Shield, ShieldOff, Trash2, Check, X, Loader2, RefreshCw, Mail, Lock, Fuel, Bell, BellOff, Send,
+  Users, KeyRound, UserPlus, Shield, ShieldOff, Trash2, Check, X, Loader2, RefreshCw, Mail, Lock, Fuel, Bell, BellOff, Send, Building2, UsersRound,
 } from "lucide-react";
 import { toast } from "sonner";
 import { isPushSupported, pushPermission, subscribeToPush, unsubscribeFromPush, sendTestPush, hasActiveSubscription } from "@/lib/push";
+import AccountPanel from "@/components/AccountPanel";
+import MembersPanel from "@/components/MembersPanel";
 
 export default function Settings() {
   const { user } = useAuth();
-  const isAdmin = user && user.role === "admin";
-  const [tab, setTab] = useState("account");
+  const isAdmin = !!(user && user.is_admin);
+  const [tab, setTab] = useState("profile");
 
   return (
     <div className="space-y-8">
@@ -18,16 +20,22 @@ export default function Settings() {
         <p className="ft-overline mb-2">SETTINGS</p>
         <h1 className="font-display text-4xl sm:text-5xl font-black tracking-tighter leading-none">Control Room</h1>
         <p className="mt-3 text-[#A3A3A3]">
-          {isAdmin ? "Manage users, approvals and password resets." : "Manage your account."}
+          {isAdmin ? "Manage your account, members, users, approvals and password resets." : "Manage your profile."}
         </p>
       </div>
 
       <div className="flex gap-1 border-b border-[#262626] overflow-x-auto">
-        <TabBtn active={tab === "account"} onClick={() => setTab("account")} testid="settings-tab-account">
-          <Lock size={14} /> Account
+        <TabBtn active={tab === "profile"} onClick={() => setTab("profile")} testid="settings-tab-account">
+          <Lock size={14} /> Profile
         </TabBtn>
         {isAdmin && (
           <>
+            <TabBtn active={tab === "account"} onClick={() => setTab("account")} testid="settings-tab-account-info">
+              <Building2 size={14} /> Account
+            </TabBtn>
+            <TabBtn active={tab === "members"} onClick={() => setTab("members")} testid="settings-tab-members">
+              <UsersRound size={14} /> Members
+            </TabBtn>
             <TabBtn active={tab === "users"} onClick={() => setTab("users")} testid="settings-tab-users">
               <Users size={14} /> Users
             </TabBtn>
@@ -41,7 +49,9 @@ export default function Settings() {
         )}
       </div>
 
-      {tab === "account" && <AccountPanel />}
+      {tab === "profile" && <ProfilePanel />}
+      {tab === "account" && isAdmin && <AccountPanel />}
+      {tab === "members" && isAdmin && <MembersPanel />}
       {tab === "users" && isAdmin && <UsersPanel />}
       {tab === "resets" && isAdmin && <ResetsPanel />}
       {tab === "prices" && isAdmin && <FuelPricesPanel />}
@@ -63,7 +73,7 @@ function TabBtn({ active, onClick, children, testid }) {
   );
 }
 
-function AccountPanel() {
+function ProfilePanel() {
   const { user } = useAuth();
   const [cur, setCur] = useState("");
   const [next, setNext] = useState("");

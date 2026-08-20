@@ -252,15 +252,52 @@ def verify_password(pw: str, hashed: str) -> bool:
     return bcrypt.checkpw(pw.encode("utf-8"), hashed.encode("utf-8"))
 
 
-def create_token(user_id: str, email: str, role: str) -> str:
+def create_token(user_id: str, email: str, role: str, account_id: Optional[str] = None) -> str:
     payload = {
         "sub": user_id,
         "email": email,
         "role": role,
+        "account_id": account_id,
         "exp": now_utc() + timedelta(hours=JWT_TTL_HOURS),
         "iat": now_utc(),
     }
     return pyjwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGO)
+
+
+# ---------- Role helpers (Phase 1: 6-role RBAC) ----------
+# Roles:
+#   super_admin      — platform-wide (no account_id)
+#   account_owner    — legacy "admin" — full account control incl. billing + members
+#   account_admin    — full account control except billing + destructive ops
+#   driver           — logs fuel/charging, submits service requests (legacy "user")
+#   viewer           — read-only across account
+#   accountant       — read + export + expenses only
+ACCOUNT_ADMIN_ROLES = {"account_owner", "account_admin"}
+ACCOUNT_STAFF_ROLES = {"account_owner", "account_admin", "driver", "viewer", "accountant"}
+
+
+def is_account_admin(user: dict) -> bool:
+    return user.get("role") in ACCOUNT_ADMIN_ROLES
+
+
+def is_super_admin(user: dict) -> bool:
+    return user.get("role") == "super_admin"
+
+
+def account_id_of(user: dict) -> Optional[str]:
+    return user.get("account_id")
+
+
+def scope(user: dict, extra: Optional[dict] = None) -> dict:
+    """Return a Mongo filter scoped to the user's tenant. Super admins bypass."""
+    base: dict = {}
+    if not is_super_admin(user):
+        aid = account_id_of(user)
+        if aid:
+            base["account_id"] = aid
+    if extra:
+        base.update(extra)
+    return base
 
 
 async def get_current_user(
@@ -281,6 +318,12 @@ async def get_current_user(
         raise HTTPException(403, "Account not active")
     user.pop("_id", None)
     user.pop("password_hash", None)
+    # Ensure account_id present (fall back to JWT claim for legacy tokens still valid)
+    if not user.get("account_id"):
+        user["account_id"] = payload.get("account_id")
+    # Convenience booleans for the frontend
+    user["is_admin"] = user.get("role") in ACCOUNT_ADMIN_ROLES or user.get("role") == "super_admin"
+    user["is_super_admin"] = user.get("role") == "super_admin"
     return user
 
 
@@ -295,12 +338,21 @@ async def get_user_from_token(token: str) -> Optional[dict]:
         return None
     u.pop("_id", None)
     u.pop("password_hash", None)
+    if not u.get("account_id"):
+        u["account_id"] = payload.get("account_id")
     return u
 
 
 async def require_admin(user: dict = Depends(get_current_user)) -> dict:
-    if user.get("role") != "admin":
+    """Legacy admin gate — now allows account_owner, account_admin, or super_admin."""
+    if not (is_account_admin(user) or is_super_admin(user)):
         raise HTTPException(403, "Admin access required")
+    return user
+
+
+async def require_super_admin(user: dict = Depends(get_current_user)) -> dict:
+    if not is_super_admin(user):
+        raise HTTPException(403, "Super admin access required")
     return user
 
 
@@ -314,6 +366,16 @@ class RegisterIn(BaseModel):
 class LoginIn(BaseModel):
     email: EmailStr
     password: str
+
+
+class SignupIn(BaseModel):
+    account_name: str
+    name: str
+    email: EmailStr
+    password: str
+    accept_terms: bool = False
+    accept_privacy: bool = False
+    marketing_opt_in: bool = False
 
 
 class VehicleIn(BaseModel):
@@ -354,8 +416,62 @@ class RefuelOut(RefuelIn):
 
 
 # ---------- Auth Routes ----------
+@api.post("/auth/signup")
+async def signup(data: SignupIn):
+    """Public multi-tenant signup. Creates a new account and an owner user."""
+    email = data.email.lower().strip()
+    if not data.accept_terms or not data.accept_privacy:
+        raise HTTPException(400, "Please accept Terms of Use and Privacy Policy")
+    if len(data.password) < 6:
+        raise HTTPException(400, "Password must be at least 6 characters")
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(400, "Email already registered")
+
+    now = iso(now_utc())
+    account_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+
+    account_doc = {
+        "id": account_id,
+        "name": (data.account_name.strip() or f"{data.name.strip()}'s Garage")[:120],
+        "owner_user_id": user_id,
+        "plan_id": "free",
+        "commercial": False,
+        "status": "active",
+        "billing_email": email,
+        "marketing_opt_in": bool(data.marketing_opt_in),
+        "legal_accepted_at": now,
+        "legal_accepted_terms_version": "v1",
+        "legal_accepted_privacy_version": "v1",
+        "created_at": now,
+        "updated_at": now,
+    }
+    user_doc = {
+        "id": user_id,
+        "account_id": account_id,
+        "email": email,
+        "name": data.name.strip(),
+        "role": "account_owner",
+        "status": "active",
+        "password_hash": hash_password(data.password),
+        "created_at": now,
+    }
+    await db.accounts.insert_one(account_doc)
+    await db.users.insert_one(user_doc)
+
+    token = create_token(user_id, email, "account_owner", account_id)
+    user_doc.pop("_id", None)
+    user_doc.pop("password_hash", None)
+    user_doc["is_admin"] = True
+    user_doc["is_super_admin"] = False
+    account_doc.pop("_id", None)
+    return {"token": token, "user": user_doc, "account": account_doc}
+
+
 @api.post("/auth/register")
 async def register(data: RegisterIn):
+    """Legacy invite-request flow for the original single-tenant deployment.
+    Prefer /auth/signup for new customers."""
     email = data.email.lower().strip()
     if await db.users.find_one({"email": email}):
         raise HTTPException(400, "Email already registered")
@@ -364,15 +480,14 @@ async def register(data: RegisterIn):
         "id": user_id,
         "email": email,
         "name": data.name.strip(),
-        "role": "user",
-        "status": "pending",  # awaits admin approval
+        "role": "driver",
+        "status": "pending",
         "password_hash": hash_password(data.password),
         "created_at": iso(now_utc()),
     }
     await db.users.insert_one(doc)
     doc.pop("_id", None)
     doc.pop("password_hash", None)
-    # No token issued until admin approves
     return {
         "token": None,
         "user": doc,
@@ -391,9 +506,11 @@ async def login(data: LoginIn):
         raise HTTPException(403, "Your account is awaiting admin approval.")
     if status == "suspended":
         raise HTTPException(403, "Your account has been suspended. Contact an admin.")
-    token = create_token(user["id"], user["email"], user["role"])
+    token = create_token(user["id"], user["email"], user["role"], user.get("account_id"))
     user.pop("_id", None)
     user.pop("password_hash", None)
+    user["is_admin"] = user.get("role") in ACCOUNT_ADMIN_ROLES or user.get("role") == "super_admin"
+    user["is_super_admin"] = user.get("role") == "super_admin"
     return {"token": token, "user": user}
 
 
@@ -568,18 +685,20 @@ async def dismiss_password_reset(rid: str, admin: dict = Depends(require_admin))
 # ---------- Vehicles (admin can CRUD; users can list) ----------
 @api.get("/vehicles", response_model=List[VehicleOut])
 async def list_vehicles(user: dict = Depends(get_current_user)):
-    docs = await db.vehicles.find({}, {"_id": 0}).sort("created_at", -1).to_list(1000)
+    docs = await db.vehicles.find(scope(user), {"_id": 0}).sort("created_at", -1).to_list(1000)
     return docs
 
 
 @api.post("/vehicles", response_model=VehicleOut)
 async def create_vehicle(data: VehicleIn, admin: dict = Depends(require_admin)):
     number = data.number.strip().upper()
-    if await db.vehicles.find_one({"number": number}):
+    aid = admin["account_id"]
+    if await db.vehicles.find_one({"number": number, "account_id": aid}):
         raise HTTPException(400, "Vehicle number already exists")
     doc = data.model_dump()
     doc["number"] = number
     doc["id"] = str(uuid.uuid4())
+    doc["account_id"] = aid
     doc["created_at"] = iso(now_utc())
     await db.vehicles.insert_one(doc)
     doc.pop("_id", None)
@@ -764,13 +883,15 @@ async def _enrich_refuel(r: dict) -> dict:
 
 @api.post("/refuels", response_model=RefuelOut)
 async def create_refuel(data: RefuelIn, user: dict = Depends(get_current_user)):
-    veh = await db.vehicles.find_one({"id": data.vehicle_id})
+    aid = user["account_id"]
+    veh = await db.vehicles.find_one({"id": data.vehicle_id, "account_id": aid})
     if not veh:
         raise HTTPException(400, "Vehicle not found")
     when_iso = data.refuelled_at or iso(now_utc())
     doc = data.model_dump()
     doc["refuelled_at"] = when_iso
     doc["id"] = str(uuid.uuid4())
+    doc["account_id"] = aid
     doc["user_id"] = user["id"]
     doc["receipt_path"] = None
     doc["created_at"] = iso(now_utc())
@@ -816,7 +937,7 @@ async def list_refuels(
     limit: int = 200,
     user: dict = Depends(get_current_user),
 ):
-    q: dict = {}
+    q: dict = dict(scope(user))
     if vehicle_id:
         q["vehicle_id"] = vehicle_id
     if date_from or date_to:
@@ -841,7 +962,7 @@ async def delete_refuel(rid: str, user: dict = Depends(get_current_user)):
     if not doc:
         raise HTTPException(404, "Refuel not found")
     # Only admin or the refuel's owner can delete
-    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+    if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
     await db.refuels.delete_one({"id": rid})
     return {"ok": True}
@@ -858,7 +979,7 @@ async def upload_receipt(rid: str, file: UploadFile = File(...), user: dict = De
     doc = await db.refuels.find_one({"id": rid})
     if not doc:
         raise HTTPException(404, "Refuel not found")
-    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+    if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
     ct = (file.content_type or "").lower()
     if ct not in _ALLOWED_MIME:
@@ -879,7 +1000,7 @@ async def delete_receipt(rid: str, user: dict = Depends(get_current_user)):
     doc = await db.refuels.find_one({"id": rid})
     if not doc:
         raise HTTPException(404, "Refuel not found")
-    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+    if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
     # Soft-delete: just clear the pointer (storage has no delete API)
     await db.refuels.update_one({"id": rid}, {"$set": {"receipt_path": None, "receipt_type": None}})
@@ -919,7 +1040,7 @@ async def get_file(
             ref_type = doc.get("file_type")
     if not ref:
         raise HTTPException(404, "File not found")
-    if user["role"] != "admin" and ref.get("user_id") is not None and ref.get("user_id") != user["id"]:
+    if not is_account_admin(user) and not is_super_admin(user) and ref.get("user_id") is not None and ref.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
     content, content_type = get_object(path)
     return Response(content=content, media_type=ref_type or content_type)
@@ -1121,9 +1242,13 @@ async def _send_web_push(user_id: str, payload: dict) -> None:
 
 
 async def _push_notification(user_id: str, kind: str, title: str, body: str, link: Optional[str] = None):
+    # Look up recipient's account for tenant scoping
+    recipient = await db.users.find_one({"id": user_id}, {"_id": 0, "account_id": 1})
+    account_id = (recipient or {}).get("account_id")
     try:
         await db.notifications.insert_one({
             "id": str(uuid.uuid4()),
+            "account_id": account_id,
             "user_id": user_id,
             "kind": kind,
             "title": title,
@@ -1158,6 +1283,7 @@ async def create_service_request(data: ServiceRequestIn, user: dict = Depends(ge
         doc["description"] = doc.get("description") or r or "Repair"
     doc["estimated_cost"] = float(doc.get("estimated_cost") or 0)
     doc["id"] = str(uuid.uuid4())
+    doc["account_id"] = user["account_id"]
     doc["user_id"] = user["id"]
     doc["user_name"] = user.get("name") or user.get("email")
     doc["status"] = "pending"
@@ -1166,7 +1292,7 @@ async def create_service_request(data: ServiceRequestIn, user: dict = Depends(ge
     doc["decided_by"] = None
     doc["admin_note"] = None
     await db.service_requests.insert_one(doc)
-    async for admin in db.users.find({"role": "admin"}, {"_id": 0, "id": 1}):
+    async for admin in db.users.find({"role": {"$in": ["account_owner", "account_admin"]}, "account_id": user["account_id"]}, {"_id": 0, "id": 1}):
         cost_note = f" (~₹{int(doc['estimated_cost'])})" if doc["estimated_cost"] else ""
         await _push_notification(
             admin["id"],
@@ -1185,8 +1311,8 @@ async def list_service_requests(
     status: Optional[str] = None,
     user: dict = Depends(get_current_user),
 ):
-    q: dict = {}
-    if user["role"] != "admin":
+    q: dict = dict(scope(user))
+    if not is_account_admin(user) and not is_super_admin(user):
         q["user_id"] = user["id"]
     if vehicle_id:
         q["vehicle_id"] = vehicle_id
@@ -1252,7 +1378,7 @@ async def complete_service_request(rid: str, user: dict = Depends(get_current_us
     doc = await db.service_requests.find_one({"id": rid})
     if not doc:
         raise HTTPException(404, "Not found")
-    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+    if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
     if doc.get("status") != "approved":
         raise HTTPException(400, "Only approved requests can be marked completed")
@@ -1265,7 +1391,7 @@ async def delete_service_request(rid: str, user: dict = Depends(get_current_user
     doc = await db.service_requests.find_one({"id": rid})
     if not doc:
         raise HTTPException(404, "Not found")
-    if user["role"] != "admin" and (doc.get("user_id") != user["id"] or doc.get("status") != "pending"):
+    if not is_account_admin(user) and not is_super_admin(user) and (doc.get("user_id") != user["id"] or doc.get("status") != "pending"):
         raise HTTPException(403, "Not allowed")
     await db.service_requests.delete_one({"id": rid})
     return {"ok": True}
@@ -1301,10 +1427,12 @@ class ServiceBillPatch(BaseModel):
 
 @api.post("/service-bills")
 async def create_service_bill(data: ServiceBillIn, user: dict = Depends(get_current_user)):
-    if not await db.vehicles.find_one({"id": data.vehicle_id}):
+    aid = user["account_id"]
+    if not await db.vehicles.find_one({"id": data.vehicle_id, "account_id": aid}):
         raise HTTPException(400, "Vehicle not found")
     doc = data.model_dump()
     doc["id"] = str(uuid.uuid4())
+    doc["account_id"] = aid
     doc["user_id"] = user["id"]
     doc["created_at"] = iso(now_utc())
     doc["bill_path"] = None
@@ -1321,7 +1449,7 @@ async def list_service_bills(
     vehicle_id: Optional[str] = None,
     user: dict = Depends(get_current_user),
 ):
-    q: dict = {}
+    q: dict = dict(scope(user))
     if vehicle_id:
         q["vehicle_id"] = vehicle_id
     docs = await db.service_bills.find(q, {"_id": 0}).sort("date", -1).to_list(1000)
@@ -1333,7 +1461,7 @@ async def update_service_bill(bid: str, data: ServiceBillPatch, user: dict = Dep
     doc = await db.service_bills.find_one({"id": bid})
     if not doc:
         raise HTTPException(404, "Bill not found")
-    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+    if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
     patch = {k: v for k, v in data.model_dump().items() if v is not None}
     if "items" in patch and patch["items"] is not None:
@@ -1350,7 +1478,7 @@ async def delete_service_bill(bid: str, user: dict = Depends(get_current_user)):
     doc = await db.service_bills.find_one({"id": bid})
     if not doc:
         raise HTTPException(404, "Bill not found")
-    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+    if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
     await db.service_bills.delete_one({"id": bid})
     return {"ok": True}
@@ -1361,7 +1489,7 @@ async def upload_service_bill_image(bid: str, file: UploadFile = File(...), user
     doc = await db.service_bills.find_one({"id": bid})
     if not doc:
         raise HTTPException(404, "Bill not found")
-    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+    if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
     ct = (file.content_type or "").lower()
     if ct not in _ALLOWED_MIME:
@@ -1438,10 +1566,12 @@ async def ocr_service_bill(file: UploadFile = File(...), user: dict = Depends(ge
 
 @api.get("/reports/vehicle-service-summary/{vehicle_id}")
 async def vehicle_service_summary(vehicle_id: str, user: dict = Depends(get_current_user)):
-    bills = await db.service_bills.find({"vehicle_id": vehicle_id}, {"_id": 0}).to_list(5000)
-    reqs = await db.service_requests.find({"vehicle_id": vehicle_id}, {"_id": 0}).to_list(5000)
-    logs = await db.service_logs.find({"vehicle_id": vehicle_id}, {"_id": 0}).to_list(5000)
-    refuels = await db.refuels.find({"vehicle_id": vehicle_id}, {"_id": 0}).sort("refuelled_at", 1).to_list(5000)
+    if not await db.vehicles.find_one(scope(user, {"id": vehicle_id})):
+        raise HTTPException(404, "Vehicle not found")
+    bills = await db.service_bills.find(scope(user, {"vehicle_id": vehicle_id}), {"_id": 0}).to_list(5000)
+    reqs = await db.service_requests.find(scope(user, {"vehicle_id": vehicle_id}), {"_id": 0}).to_list(5000)
+    logs = await db.service_logs.find(scope(user, {"vehicle_id": vehicle_id}), {"_id": 0}).to_list(5000)
+    refuels = await db.refuels.find(scope(user, {"vehicle_id": vehicle_id}), {"_id": 0}).sort("refuelled_at", 1).to_list(5000)
     total_service = sum((b.get("total_amount", 0) or 0) for b in bills)
     total_fuel = sum((r.get("amount", 0) or 0) for r in refuels)
     total_km = 0
@@ -1489,6 +1619,286 @@ async def read_all_notifications(user: dict = Depends(get_current_user)):
     return {"ok": True}
 
 
+# ---------- Legal Pages (public + super-admin editable) ----------
+@api.get("/legal/{slug}")
+async def get_legal_page(slug: str):
+    doc = await db.legal_pages.find_one({"slug": slug}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Legal page not found")
+    return doc
+
+
+@api.get("/legal")
+async def list_legal_pages():
+    docs = await db.legal_pages.find({}, {"_id": 0}).sort("slug", 1).to_list(50)
+    return docs
+
+
+class LegalPageUpdate(BaseModel):
+    title: Optional[str] = None
+    content_md: Optional[str] = None
+
+
+@api.patch("/admin/legal/{slug}")
+async def update_legal_page(slug: str, data: LegalPageUpdate, user: dict = Depends(require_super_admin)):
+    upd: dict = {"updated_at": iso(now_utc()), "updated_by": user["id"]}
+    if data.title is not None:
+        upd["title"] = data.title.strip()
+    if data.content_md is not None:
+        upd["content_md"] = data.content_md
+    r = await db.legal_pages.update_one({"slug": slug}, {"$set": upd})
+    if r.matched_count == 0:
+        raise HTTPException(404, "Legal page not found")
+    doc = await db.legal_pages.find_one({"slug": slug}, {"_id": 0})
+    return doc
+
+
+# ---------- Operator / Legal Config (super-admin editable) ----------
+@api.get("/legal/config/operator")
+async def get_operator_config():
+    doc = await db.settings.find_one({"key": "operator"}, {"_id": 0})
+    return (doc or {}).get("value") or {}
+
+
+@api.patch("/admin/legal/config/operator")
+async def update_operator_config(data: dict = Body(...), user: dict = Depends(require_super_admin)):
+    allowed = {"legal_entity", "registered_address", "support_email", "grievance_contact", "jurisdiction", "effective_date"}
+    val = {k: str(v).strip() for k, v in data.items() if k in allowed and v is not None}
+    await db.settings.update_one({"key": "operator"}, {"$set": {"value": val, "updated_at": iso(now_utc())}}, upsert=True)
+    return val
+
+
+# ---------- Account (self-service) ----------
+@api.get("/account")
+async def get_my_account(user: dict = Depends(get_current_user)):
+    if not user.get("account_id"):
+        return {}
+    doc = await db.accounts.find_one({"id": user["account_id"]}, {"_id": 0})
+    return doc or {}
+
+
+class AccountUpdate(BaseModel):
+    name: Optional[str] = None
+    billing_email: Optional[EmailStr] = None
+    phone: Optional[str] = None
+    gstin: Optional[str] = None
+    address: Optional[str] = None
+    marketing_opt_in: Optional[bool] = None
+
+
+@api.patch("/account")
+async def update_my_account(data: AccountUpdate, user: dict = Depends(require_admin)):
+    upd = {k: v for k, v in data.model_dump(exclude_none=True).items()}
+    upd["updated_at"] = iso(now_utc())
+    await db.accounts.update_one({"id": user["account_id"]}, {"$set": upd})
+    return await db.accounts.find_one({"id": user["account_id"]}, {"_id": 0})
+
+
+@api.get("/account/export")
+async def export_my_account(user: dict = Depends(require_admin)):
+    """Self-service DPDP-aware data export for the current account."""
+    aid = user["account_id"]
+    if not aid:
+        raise HTTPException(400, "No account")
+    account = await db.accounts.find_one({"id": aid}, {"_id": 0})
+    users = await db.users.find({"account_id": aid}, {"_id": 0, "password_hash": 0}).to_list(500)
+    vehicles = await db.vehicles.find({"account_id": aid}, {"_id": 0}).to_list(5000)
+    refuels = await db.refuels.find({"account_id": aid}, {"_id": 0}).to_list(50000)
+    service_requests = await db.service_requests.find({"account_id": aid}, {"_id": 0}).to_list(50000)
+    service_bills = await db.service_bills.find({"account_id": aid}, {"_id": 0}).to_list(50000)
+    service_logs = await db.service_logs.find({"account_id": aid}, {"_id": 0}).to_list(50000)
+    vehicle_documents = await db.vehicle_documents.find({"account_id": aid}, {"_id": 0}).to_list(5000)
+    notifications = await db.notifications.find({"account_id": aid}, {"_id": 0}).to_list(2000)
+    return {
+        "exported_at": iso(now_utc()),
+        "account": account,
+        "users": users,
+        "vehicles": vehicles,
+        "refuels": refuels,
+        "service_requests": service_requests,
+        "service_bills": service_bills,
+        "service_logs": service_logs,
+        "vehicle_documents": vehicle_documents,
+        "notifications": notifications,
+    }
+
+
+class DeleteAccountIn(BaseModel):
+    confirm_email: str
+    reason: Optional[str] = None
+
+
+@api.post("/account/delete")
+async def delete_my_account(data: DeleteAccountIn, user: dict = Depends(require_admin)):
+    """Only account_owner may permanently close their account."""
+    if user.get("role") != "account_owner":
+        raise HTTPException(403, "Only the Account Owner may close this account")
+    aid = user["account_id"]
+    if not aid or aid == "default":
+        raise HTTPException(400, "The Default Account cannot be deleted from the UI")
+    # Verify the owner's email as a safety confirmation
+    if data.confirm_email.strip().lower() != user["email"].lower():
+        raise HTTPException(400, "Confirmation email does not match your login email")
+    # Wipe every tenant document
+    for coll in (
+        db.refuels, db.service_requests, db.service_bills, db.service_logs,
+        db.vehicle_documents, db.notifications, db.push_subscriptions,
+        db.vehicles, db.invitations, db.users,
+    ):
+        await coll.delete_many({"account_id": aid})
+    await db.accounts.delete_one({"id": aid})
+    # Log the event for compliance
+    await db.audit_events.insert_one({
+        "id": str(uuid.uuid4()),
+        "account_id": aid,
+        "actor_user_id": user["id"],
+        "action": "account_deleted",
+        "target_collection": "accounts",
+        "target_id": aid,
+        "details": {"reason": (data.reason or "").strip()[:500]},
+        "created_at": iso(now_utc()),
+    })
+    return {"ok": True, "message": "Your account and all its data have been permanently deleted."}
+
+
+# ---------- Members / Invitations ----------
+_INVITE_ROLES = ("account_admin", "driver", "viewer", "accountant")
+
+
+class InviteIn(BaseModel):
+    email: EmailStr
+    name: Optional[str] = None
+    role: Literal["account_admin", "driver", "viewer", "accountant"] = "driver"
+    vehicle_ids: Optional[List[str]] = None  # None = all vehicles
+
+
+class AcceptInviteIn(BaseModel):
+    token: str
+    password: str
+    name: Optional[str] = None
+
+
+@api.get("/members")
+async def list_members(user: dict = Depends(require_admin)):
+    aid = user["account_id"]
+    members = await db.users.find({"account_id": aid}, {"_id": 0, "password_hash": 0}).sort("created_at", -1).to_list(500)
+    return members
+
+
+@api.post("/members/invite")
+async def invite_member(data: InviteIn, user: dict = Depends(require_admin)):
+    aid = user["account_id"]
+    email = data.email.lower().strip()
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(400, "This email already belongs to a user")
+    # Rescind any prior pending invite for this email
+    await db.invitations.delete_many({"account_id": aid, "email": email, "accepted": {"$ne": True}})
+    token = base64.urlsafe_b64encode(os.urandom(24)).rstrip(b"=").decode("ascii")
+    now = iso(now_utc())
+    expires = iso(now_utc() + timedelta(days=7))
+    doc = {
+        "id": str(uuid.uuid4()),
+        "account_id": aid,
+        "email": email,
+        "name": (data.name or "").strip() or None,
+        "role": data.role,
+        "vehicle_ids": data.vehicle_ids or [],  # empty list means all vehicles in account
+        "invited_by": user["id"],
+        "token": token,
+        "expires_at": expires,
+        "accepted": False,
+        "created_at": now,
+    }
+    await db.invitations.insert_one(doc)
+    doc.pop("_id", None)
+    # Return the invitation URL so the inviter can copy/share (email delivery TODO)
+    invite_url = f"/invite/{token}"
+    return {**doc, "invite_url": invite_url}
+
+
+@api.get("/invitations/{token}")
+async def preview_invitation(token: str):
+    inv = await db.invitations.find_one({"token": token}, {"_id": 0})
+    if not inv or inv.get("accepted") or (inv.get("expires_at") and inv["expires_at"] < iso(now_utc())):
+        raise HTTPException(404, "Invitation not found or expired")
+    account = await db.accounts.find_one({"id": inv["account_id"]}, {"_id": 0, "id": 1, "name": 1})
+    return {
+        "email": inv["email"],
+        "name": inv.get("name"),
+        "role": inv["role"],
+        "account_name": (account or {}).get("name"),
+    }
+
+
+@api.post("/invitations/accept")
+async def accept_invitation(data: AcceptInviteIn):
+    inv = await db.invitations.find_one({"token": data.token})
+    if not inv or inv.get("accepted") or (inv.get("expires_at") and inv["expires_at"] < iso(now_utc())):
+        raise HTTPException(400, "Invitation not found or expired")
+    if len(data.password) < 6:
+        raise HTTPException(400, "Password must be at least 6 characters")
+    if await db.users.find_one({"email": inv["email"]}):
+        raise HTTPException(400, "This email is already registered")
+    user_id = str(uuid.uuid4())
+    doc = {
+        "id": user_id,
+        "account_id": inv["account_id"],
+        "email": inv["email"],
+        "name": (data.name or inv.get("name") or inv["email"].split("@")[0]).strip(),
+        "role": inv["role"],
+        "status": "active",
+        "invited_by": inv.get("invited_by"),
+        "vehicle_ids": inv.get("vehicle_ids") or [],
+        "password_hash": hash_password(data.password),
+        "created_at": iso(now_utc()),
+    }
+    await db.users.insert_one(doc)
+    await db.invitations.update_one(
+        {"id": inv["id"]},
+        {"$set": {"accepted": True, "accepted_at": iso(now_utc()), "user_id": user_id}},
+    )
+    token = create_token(user_id, inv["email"], inv["role"], inv["account_id"])
+    doc.pop("_id", None)
+    doc.pop("password_hash", None)
+    doc["is_admin"] = inv["role"] in ACCOUNT_ADMIN_ROLES
+    doc["is_super_admin"] = False
+    return {"token": token, "user": doc}
+
+
+class MemberUpdate(BaseModel):
+    role: Optional[Literal["account_admin", "driver", "viewer", "accountant"]] = None
+    name: Optional[str] = None
+    status: Optional[Literal["active", "suspended"]] = None
+    vehicle_ids: Optional[List[str]] = None
+
+
+@api.patch("/members/{user_id}")
+async def update_member(user_id: str, data: MemberUpdate, user: dict = Depends(require_admin)):
+    aid = user["account_id"]
+    target = await db.users.find_one({"id": user_id, "account_id": aid})
+    if not target:
+        raise HTTPException(404, "Member not found")
+    if target.get("role") == "account_owner":
+        raise HTTPException(400, "The Account Owner cannot be modified from here")
+    upd = {k: v for k, v in data.model_dump(exclude_none=True).items()}
+    if upd:
+        await db.users.update_one({"id": user_id, "account_id": aid}, {"$set": upd})
+    doc = await db.users.find_one({"id": user_id, "account_id": aid}, {"_id": 0, "password_hash": 0})
+    return doc
+
+
+@api.delete("/members/{user_id}")
+async def remove_member(user_id: str, user: dict = Depends(require_admin)):
+    aid = user["account_id"]
+    target = await db.users.find_one({"id": user_id, "account_id": aid})
+    if not target:
+        raise HTTPException(404, "Member not found")
+    if target.get("role") == "account_owner":
+        raise HTTPException(400, "The Account Owner cannot be removed")
+    await db.users.delete_one({"id": user_id, "account_id": aid})
+    return {"ok": True}
+
+
 # ---------- Web Push Subscriptions ----------
 class PushSubscriptionIn(BaseModel):
     endpoint: str
@@ -1508,6 +1918,7 @@ async def push_subscribe(data: PushSubscriptionIn, user: dict = Depends(get_curr
     if not data.endpoint or not data.keys:
         raise HTTPException(400, "Invalid subscription payload")
     doc = {
+        "account_id": user["account_id"],
         "user_id": user["id"],
         "endpoint": data.endpoint,
         "subscription": {"endpoint": data.endpoint, "keys": data.keys},
@@ -1623,9 +2034,9 @@ async def _ocr_document(doc_type: str, raw_bytes: bytes, mime_type: str = "image
 
 @api.get("/vehicles/{vid}/documents", response_model=List[DocumentOut])
 async def list_vehicle_documents(vid: str, user: dict = Depends(get_current_user)):
-    if not await db.vehicles.find_one({"id": vid}):
+    if not await db.vehicles.find_one(scope(user, {"id": vid})):
         raise HTTPException(404, "Vehicle not found")
-    docs = await db.vehicle_documents.find({"vehicle_id": vid}, {"_id": 0}).sort("uploaded_at", -1).to_list(200)
+    docs = await db.vehicle_documents.find(scope(user, {"vehicle_id": vid}), {"_id": 0}).sort("uploaded_at", -1).to_list(200)
     return docs
 
 
@@ -1665,6 +2076,7 @@ async def upload_vehicle_document(
     # Keep full history — newest is treated as active by uploaded_at ordering.
     doc = {
         "id": str(uuid.uuid4()),
+        "account_id": user["account_id"],
         "vehicle_id": vid,
         "doc_type": doc_type,
         "file_path": stored_path,
@@ -1780,14 +2192,14 @@ async def _run_insurance_reminders() -> dict:
 
 @api.post("/insurance/reminders/run")
 async def run_insurance_reminders_now(user: dict = Depends(get_current_user)):
-    if user["role"] != "admin":
+    if not is_account_admin(user) and not is_super_admin(user):
         raise HTTPException(403, "Admin only")
     return await _run_document_reminders()
 
 
 @api.post("/documents/reminders/run")
 async def run_document_reminders_now(user: dict = Depends(get_current_user)):
-    if user["role"] != "admin":
+    if not is_account_admin(user) and not is_super_admin(user):
         raise HTTPException(403, "Admin only")
     return await _run_document_reminders()
 
@@ -1800,10 +2212,10 @@ async def documents_expiring(user: dict = Depends(get_current_user)):
     for doc_type, (_, _, expiry_field, _) in DOC_META_BE.items():
         if not expiry_field:
             continue
-        vehicle_ids = await db.vehicle_documents.distinct("vehicle_id", {"doc_type": doc_type})
+        vehicle_ids = await db.vehicle_documents.distinct("vehicle_id", scope(user, {"doc_type": doc_type}))
         for vid in vehicle_ids:
             d = await db.vehicle_documents.find_one(
-                {"vehicle_id": vid, "doc_type": doc_type},
+                scope(user, {"vehicle_id": vid, "doc_type": doc_type}),
                 sort=[("uploaded_at", -1)],
             )
             if not d:
@@ -1844,7 +2256,7 @@ async def documents_status(user: dict = Depends(get_current_user)):
     """Fleet-wide document status. For each vehicle returns the LATEST RC, Insurance
     and PUC (or nulls) with expiry evaluation."""
     today = datetime.now(timezone.utc).date()
-    vehicles = await db.vehicles.find({}, {"_id": 0}).sort("number", 1).to_list(1000)
+    vehicles = await db.vehicles.find(scope(user), {"_id": 0}).sort("number", 1).to_list(1000)
     result = []
     for v in vehicles:
         vid = v["id"]
@@ -1856,7 +2268,7 @@ async def documents_status(user: dict = Depends(get_current_user)):
         }
         for doc_type, (_, _, expiry_field, _) in DOC_META_BE.items():
             latest = await db.vehicle_documents.find_one(
-                {"vehicle_id": vid, "doc_type": doc_type},
+                scope(user, {"vehicle_id": vid, "doc_type": doc_type}),
                 sort=[("uploaded_at", -1)],
             )
             if not latest:
@@ -1957,12 +2369,14 @@ class ServiceLogIn(BaseModel):
 
 @api.post("/service-logs")
 async def create_service_log(data: ServiceLogIn, user: dict = Depends(get_current_user)):
-    if not await db.vehicles.find_one({"id": data.vehicle_id}):
+    aid = user["account_id"]
+    if not await db.vehicles.find_one({"id": data.vehicle_id, "account_id": aid}):
         raise HTTPException(400, "Vehicle not found")
     if data.kind == "repair" and not (data.title and data.title.strip()):
         raise HTTPException(400, "Repair title is required")
     doc = data.model_dump()
     doc["id"] = str(uuid.uuid4())
+    doc["account_id"] = aid
     doc["user_id"] = user["id"]
     doc["date"] = data.date or iso(now_utc())
     if data.kind == "routine":
@@ -1979,8 +2393,8 @@ async def list_service_logs(
     kind: Optional[str] = None,
     user: dict = Depends(get_current_user),
 ):
-    q: dict = {}
-    if user["role"] != "admin":
+    q: dict = dict(scope(user))
+    if not is_account_admin(user) and not is_super_admin(user):
         q["user_id"] = user["id"]
     if vehicle_id:
         q["vehicle_id"] = vehicle_id
@@ -1995,7 +2409,7 @@ async def delete_service_log(lid: str, user: dict = Depends(get_current_user)):
     doc = await db.service_logs.find_one({"id": lid})
     if not doc:
         raise HTTPException(404, "Not found")
-    if user["role"] != "admin" and doc.get("user_id") != user["id"]:
+    if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
     await db.service_logs.delete_one({"id": lid})
     return {"ok": True}
@@ -2013,7 +2427,7 @@ def _months_between(iso_a: str, iso_b: str) -> float:
 
 @api.get("/reports/service-reminders")
 async def service_reminders(user: dict = Depends(get_current_user)):
-    vehicles = await db.vehicles.find({}, {"_id": 0}).to_list(1000)
+    vehicles = await db.vehicles.find(scope(user), {"_id": 0}).to_list(1000)
     now_iso = iso(now_utc())
     out = []
     for v in vehicles:
@@ -2085,14 +2499,14 @@ async def vehicle_timeline(
         refuels_q["refuelled_at"] = range_q
         logs_q["date"] = range_q
         bills_q["date"] = range_q
-    refuels = await db.refuels.find(refuels_q, {"_id": 0}).to_list(5000)
-    logs = await db.service_logs.find(logs_q, {"_id": 0}).to_list(5000)
-    bills = await db.service_bills.find(bills_q, {"_id": 0}).to_list(5000)
+    refuels = await db.refuels.find(scope(user, refuels_q), {"_id": 0}).to_list(5000)
+    logs = await db.service_logs.find(scope(user, logs_q), {"_id": 0}).to_list(5000)
+    bills = await db.service_bills.find(scope(user, bills_q), {"_id": 0}).to_list(5000)
     # Include approved/completed service_requests as timeline events (new-style logs)
     req_q = {"vehicle_id": vehicle_id, "status": {"$in": ["approved", "completed"]}}
     if range_q:
         req_q["created_at"] = range_q
-    reqs = await db.service_requests.find(req_q, {"_id": 0}).to_list(5000)
+    reqs = await db.service_requests.find(scope(user, req_q), {"_id": 0}).to_list(5000)
 
     events = []
     for r in refuels:
@@ -2171,11 +2585,13 @@ async def vehicle_timeline(
 # ---------- Routine service analytics ----------
 @api.get("/reports/routine-analysis/{vehicle_id}")
 async def routine_analysis(vehicle_id: str, user: dict = Depends(get_current_user)):
+    if not await db.vehicles.find_one(scope(user, {"id": vehicle_id})):
+        raise HTTPException(404, "Vehicle not found")
     logs = await db.service_logs.find(
-        {"vehicle_id": vehicle_id, "kind": "routine"}, {"_id": 0}
+        scope(user, {"vehicle_id": vehicle_id, "kind": "routine"}), {"_id": 0}
     ).to_list(2000)
     reqs = await db.service_requests.find(
-        {"vehicle_id": vehicle_id, "kind": "routine", "status": {"$in": ["approved", "completed"]}},
+        scope(user, {"vehicle_id": vehicle_id, "kind": "routine", "status": {"$in": ["approved", "completed"]}}),
         {"_id": 0},
     ).to_list(2000)
     # Normalize into {odometer, date}
@@ -2225,7 +2641,7 @@ async def report_summary(
     totals = {}
     for k, s in starts.items():
         docs = await db.refuels.find(
-            {"refuelled_at": {"$gte": iso(s)}}, {"_id": 0, "amount": 1, "litres": 1}
+            scope(user, {"refuelled_at": {"$gte": iso(s)}}), {"_id": 0, "amount": 1, "litres": 1}
         ).to_list(50000)
         totals[k] = {
             "amount": round(sum(d.get("amount", 0) or 0 for d in docs), 2),
@@ -2244,7 +2660,7 @@ async def report_summary(
         range_q["refuelled_at"] = r
 
     # Range totals
-    range_docs = await db.refuels.find(range_q, {"_id": 0, "amount": 1, "litres": 1}).to_list(50000) if range_q else None
+    range_docs = await db.refuels.find(scope(user, range_q), {"_id": 0, "amount": 1, "litres": 1}).to_list(50000) if range_q else None
     range_total = None
     if range_docs is not None:
         range_total = {
@@ -2253,14 +2669,14 @@ async def report_summary(
             "count": len(range_docs),
         }
 
-    vehicles = await db.vehicles.find({}, {"_id": 0}).to_list(1000)
+    vehicles = await db.vehicles.find(scope(user), {"_id": 0}).to_list(1000)
     per_vehicle = []
     for v in vehicles:
         vq = {"vehicle_id": v["id"]}
         if range_q:
             vq.update(range_q)
         refuels = (
-            await db.refuels.find(vq, {"_id": 0})
+            await db.refuels.find(scope(user, vq), {"_id": 0})
             .sort("refuelled_at", 1)
             .to_list(5000)
         )
@@ -2296,11 +2712,11 @@ async def report_summary(
     best_vehicle = max(with_mileage, key=lambda p: p["avg_mileage"]) if with_mileage else None
     # daily spend
     if range_q:
-        docs_daily = await db.refuels.find(range_q, {"_id": 0, "amount": 1, "refuelled_at": 1}).sort("refuelled_at", 1).to_list(50000)
+        docs_daily = await db.refuels.find(scope(user, range_q), {"_id": 0, "amount": 1, "refuelled_at": 1}).sort("refuelled_at", 1).to_list(50000)
     else:
         thirty = now - timedelta(days=30)
         docs_daily = await db.refuels.find(
-            {"refuelled_at": {"$gte": iso(thirty)}}, {"_id": 0, "amount": 1, "refuelled_at": 1}
+            scope(user, {"refuelled_at": {"$gte": iso(thirty)}}), {"_id": 0, "amount": 1, "refuelled_at": 1}
         ).sort("refuelled_at", 1).to_list(50000)
     daily: dict = {}
     for d in docs_daily:
@@ -2308,7 +2724,7 @@ async def report_summary(
         daily[day] = daily.get(day, 0) + (d.get("amount", 0) or 0)
     daily_series = [{"date": k, "amount": round(v, 2)} for k, v in sorted(daily.items())]
     station_agg: dict = {}
-    all_refuels = await db.refuels.find(range_q if range_q else {}, {"_id": 0, "station": 1, "amount": 1}).to_list(50000)
+    all_refuels = await db.refuels.find(scope(user, range_q if range_q else {}), {"_id": 0, "station": 1, "amount": 1}).to_list(50000)
     for r in all_refuels:
         st = (r.get("station") or "Unknown").strip() or "Unknown"
         station_agg[st] = station_agg.get(st, 0) + (r.get("amount", 0) or 0)
@@ -2344,7 +2760,7 @@ async def economy_trend(
             r["$lte"] = (date_to + "T23:59:59Z") if len(date_to) == 10 else date_to
         q["refuelled_at"] = r
     refuels = (
-        await db.refuels.find(q, {"_id": 0})
+        await db.refuels.find(scope(user, q), {"_id": 0})
         .sort("refuelled_at", 1)
         .to_list(5000)
     )
@@ -2510,6 +2926,15 @@ async def on_start():
     await db.vehicle_documents.create_index([("vehicle_id", 1), ("doc_type", 1)])
     await db.push_subscriptions.create_index("endpoint", unique=True)
     await db.push_subscriptions.create_index("user_id")
+    # Phase 0 — multi-tenant collections
+    await db.accounts.create_index("id", unique=True)
+    await db.accounts.create_index("owner_user_id")
+    await db.invitations.create_index("id", unique=True)
+    await db.invitations.create_index("token", unique=True)
+    await db.invitations.create_index([("account_id", 1), ("email", 1)])
+    await db.legal_pages.create_index("slug", unique=True)
+    await db.audit_events.create_index([("account_id", 1), ("created_at", -1)])
+    await db.audit_events.create_index([("actor_user_id", 1), ("created_at", -1)])
     # seed default fuel prices
     if not await db.settings.find_one({"key": "fuel_prices"}):
         await db.settings.insert_one({
@@ -2520,6 +2945,77 @@ async def on_start():
         })
     # backfill status="active" on any legacy user missing it
     await db.users.update_many({"status": {"$exists": False}}, {"$set": {"status": "active"}})
+    # ---------- Phase 0 migration: legacy admin/user roles → new 6-role model ----------
+    # Bring existing role="admin" up to "account_owner", role="user" down to "driver"
+    await db.users.update_many({"role": "admin"}, {"$set": {"role": "account_owner"}})
+    await db.users.update_many({"role": "user"}, {"$set": {"role": "driver"}})
+    # ---------- Phase 0 migration: default Account for all legacy data ----------
+    default_account = await db.accounts.find_one({"id": "default"})
+    if not default_account:
+        # Pick a plausible owner: the first account_owner if any, else any user
+        owner = await db.users.find_one({"role": "account_owner"}) or await db.users.find_one({})
+        owner_id = owner["id"] if owner else None
+        await db.accounts.insert_one({
+            "id": "default",
+            "name": "Default Account",
+            "owner_user_id": owner_id,
+            "plan_id": "free",
+            "commercial": False,
+            "status": "active",
+            "billing_email": (owner or {}).get("email"),
+            "marketing_opt_in": False,
+            "legal_accepted_at": iso(now_utc()),
+            "created_at": iso(now_utc()),
+            "updated_at": iso(now_utc()),
+        })
+        logger.info("Seeded Default Account with owner=%s", owner_id)
+    # Backfill account_id on every legacy document
+    _COLLS_TO_SCOPE = [
+        db.users, db.vehicles, db.refuels, db.service_requests, db.service_bills,
+        db.service_logs, db.vehicle_documents, db.notifications, db.push_subscriptions,
+        db.password_resets,
+    ]
+    for coll in _COLLS_TO_SCOPE:
+        await coll.update_many({"account_id": {"$exists": False}}, {"$set": {"account_id": "default"}})
+    # ---------- Seed legal pages (blank editable placeholders) ----------
+    LEGAL_SLUGS = [
+        ("terms", "Terms of Use"),
+        ("privacy", "Privacy Policy"),
+        ("billing", "Subscription, Billing & Cancellation"),
+        ("refund", "Refund Policy"),
+        ("cookies", "Cookie Policy"),
+        ("data-deletion", "Data Deletion & Account Closure"),
+        ("ai-disclaimer", "AI & Vehicle Health Disclaimer"),
+        ("aup", "Acceptable Use Policy"),
+        ("grievance", "Grievance & Contact"),
+        ("location", "Location Permission Notice"),
+        ("marketing", "Marketing Consent"),
+        ("invited-member", "Invited Member Terms"),
+    ]
+    for slug, title in LEGAL_SLUGS:
+        if not await db.legal_pages.find_one({"slug": slug}):
+            await db.legal_pages.insert_one({
+                "slug": slug,
+                "title": title,
+                "content_md": "",
+                "version": "v1",
+                "updated_at": iso(now_utc()),
+                "updated_by": None,
+            })
+    # ---------- Seed operator/legal configuration ----------
+    if not await db.settings.find_one({"key": "operator"}):
+        await db.settings.insert_one({
+            "key": "operator",
+            "value": {
+                "legal_entity": "",
+                "registered_address": "",
+                "support_email": "",
+                "grievance_contact": "",
+                "jurisdiction": "India",
+                "effective_date": iso(now_utc())[:10],
+            },
+            "updated_at": iso(now_utc()),
+        })
     # init object storage (best-effort)
     try:
         init_storage()
@@ -2551,27 +3047,51 @@ async def on_start():
                 logger.warning("Document reminder run failed: %s", e)
             await asyncio.sleep(24 * 3600)
     asyncio.create_task(_insurance_reminder_loop())
-    # seed admin
+    # seed admin (legacy env-driven admin becomes the Default Account owner)
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@fueltrack.app").lower()
     admin_pw = os.environ.get("ADMIN_PASSWORD", "admin123")
     existing = await db.users.find_one({"email": admin_email})
     if not existing:
+        admin_id = str(uuid.uuid4())
         await db.users.insert_one({
-            "id": str(uuid.uuid4()),
+            "id": admin_id,
+            "account_id": "default",
             "email": admin_email,
             "name": "Admin",
-            "role": "admin",
+            "role": "account_owner",
             "status": "active",
             "password_hash": hash_password(admin_pw),
             "created_at": iso(now_utc()),
         })
+        await db.accounts.update_one({"id": "default"}, {"$set": {"owner_user_id": admin_id, "billing_email": admin_email}})
         logger.info("Seeded admin user %s", admin_email)
     else:
-        # Ensure admin is active + role is admin
-        update = {"status": "active", "role": "admin"}
+        # Ensure admin is active + is account_owner + belongs to default account
+        update = {"status": "active", "role": "account_owner", "account_id": "default"}
         if not verify_password(admin_pw, existing["password_hash"]):
             update["password_hash"] = hash_password(admin_pw)
         await db.users.update_one({"email": admin_email}, {"$set": update})
+        await db.accounts.update_one({"id": "default"}, {"$set": {"owner_user_id": existing["id"], "billing_email": admin_email}})
+
+    # ---------- Seed a Super Admin (platform-wide) ----------
+    sa_email = os.environ.get("SUPER_ADMIN_EMAIL", "").lower().strip()
+    sa_pw = os.environ.get("SUPER_ADMIN_PASSWORD", "")
+    if sa_email and sa_pw:
+        existing_sa = await db.users.find_one({"email": sa_email})
+        if not existing_sa:
+            await db.users.insert_one({
+                "id": str(uuid.uuid4()),
+                "account_id": None,
+                "email": sa_email,
+                "name": "Super Admin",
+                "role": "super_admin",
+                "status": "active",
+                "password_hash": hash_password(sa_pw),
+                "created_at": iso(now_utc()),
+            })
+            logger.info("Seeded super admin %s", sa_email)
+        else:
+            await db.users.update_one({"email": sa_email}, {"$set": {"role": "super_admin", "status": "active", "account_id": None}})
 
 
 @app.on_event("shutdown")

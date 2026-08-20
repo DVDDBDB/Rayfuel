@@ -43,6 +43,50 @@ See `/app/memory/test_credentials.md`.
 - P2: Fuel price alerts (spike notifications)
 - P3: (done) PWA + offline receipt capture with sync
 
+## Iteration 18 (20 Aug 2026) — Multi-tenant SaaS foundation (Phase 0 + 1)
+### Tenant model
+- ✅ New `accounts` collection. Every existing document (users, vehicles, refuels, service_*, vehicle_documents, notifications, push_subscriptions) got an `account_id` field via automatic startup migration.
+- ✅ **Default Account** created and all legacy data assigned to it. The seeded admin becomes the Default Account's `account_owner`.
+- ✅ JWT payload now carries `account_id` alongside `sub`, `email`, `role`. Login/signup both mint tenant-scoped tokens.
+- ✅ Every response from `/auth/me` and login exposes `is_admin` + `is_super_admin` booleans so the frontend never has to enumerate role strings.
+- ✅ **6-role RBAC**: `super_admin`, `account_owner`, `account_admin`, `driver`, `viewer`, `accountant` (legacy `admin` → `account_owner`; legacy `user` → `driver`). `require_admin` now recognises owner + admin + super_admin.
+- ✅ New helper `scope(user, extra)` — one-line tenant-filter injection. Applied to all high-risk queries: `/vehicles`, `/refuels`, `/service-requests`, `/service-bills`, `/service-logs`, `/vehicle-documents`, `/reports/summary`, `/reports/economy`, `/reports/vehicle-service-summary`, `/reports/vehicle-timeline`, `/reports/routine-analysis`, `/reports/service-reminders`, `/documents/expiring`, `/documents/status`.
+- ✅ Verified isolation: a new signup sees 0 rows across every endpoint even though the DB holds 6 legacy vehicles and 88 L of legacy fuel data.
+
+### Public signup + invitations
+- ✅ `POST /api/auth/signup` — creates account + owner user + JWT in one shot. Requires acceptance of Terms + Privacy.
+- ✅ `POST /api/members/invite` — Account Owner/Admin only. Issues a 7-day token; frontend copies the link to clipboard.
+- ✅ `GET /api/invitations/{token}` — public preview showing account name, invited role.
+- ✅ `POST /api/invitations/accept` — invitee sets password, joins tenant, receives JWT. New user is created scoped to the inviter's account.
+- ✅ `GET /api/members`, `PATCH /api/members/{id}`, `DELETE /api/members/{id}` — manage roles / suspend / remove. Account Owner protected from modification/removal.
+
+### Legal pages
+- ✅ 12 slugs seeded (blank, editable): `terms`, `privacy`, `billing`, `refund`, `cookies`, `data-deletion`, `ai-disclaimer`, `aup`, `grievance`, `location`, `marketing`, `invited-member`.
+- ✅ Public `GET /api/legal/{slug}` and `GET /api/legal`; Super Admin `PATCH /api/admin/legal/{slug}`.
+- ✅ Operator config (`legal_entity`, `registered_address`, `support_email`, `grievance_contact`, `jurisdiction`, `effective_date`) editable by Super Admin, rendered as legal-page footer.
+- ✅ Frontend `/legal/:slug` renders Markdown safely (headings, lists, links, emphasis) with a "not published yet" placeholder + support-email fallback.
+
+### Self-service DPDP workflows
+- ✅ `GET /api/account/export` — downloads a full JSON of every tenant document.
+- ✅ `POST /api/account/delete` — owner-only, requires typing the owner's email to confirm; hard-deletes all tenant data and writes an `audit_events` row.
+
+### Frontend
+- ✅ New pages: `/signup` (public), `/invite/:token` (public), `/legal/:slug` (public).
+- ✅ Settings gained new tabs: **Profile** (change password + push), **Account** (billing details, data export, danger zone / close account), **Members** (invitation flow, role editor, suspend/remove).
+- ✅ Login page now points to `/signup` instead of the legacy `/register`.
+- ✅ Layout, ProtectedRoute, Refuels, Service, Dashboard updated to use `user.is_admin` (works for all admin-tier roles).
+
+### Super Admin
+- ✅ New `super_admin` role with no `account_id`. Bootstrapped via `SUPER_ADMIN_EMAIL` / `SUPER_ADMIN_PASSWORD` env vars (defaults: superadmin@fueltrack.app / super123).
+- ✅ `require_super_admin` gate applied to legal editors and operator config.
+
+### Verified end-to-end via Playwright + curl
+- Public signup → tenant + owner created; JWT includes account_id.
+- Legacy admin migration: `admin@fueltrack.app` promoted to `account_owner` on Default Account, sees all legacy data.
+- New tenant Rakesh: signup → members panel → invite driver → driver accepts → both users see the same (empty) tenant, zero legacy data.
+- Dashboard for Rakesh reports ₹0 across day/week/month/year — no leakage.
+- `/account/export` for Rakesh yields 2 users, 1 vehicle, 0 refuels (his own data only).
+
 ## Iteration 17 (11 Aug 2026) — Storage auto-fallback + PDF documents
 - ✅ **Storage auto-fallback** — new `_effective_backend()` helper: when `STORAGE_BACKEND=emergent` but the Emergent Object Storage API is unreachable (no `EMERGENT_LLM_KEY` or `init_storage()` returns null), uploads/reads silently degrade to local disk. Also catches runtime 503s from Emergent and falls back on-the-fly. Result: self-hosted deployments (e.g. Hostinger) never see the "Object storage unavailable" error again.
 - ✅ **PDF document uploads** — RC / Insurance / PUC now accept `application/pdf` alongside JPEG/PNG/WEBP. Max size raised to 15 MB. Gemini vision OCR passes the correct `mime_type` so it can read the PDF directly.
