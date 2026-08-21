@@ -25,7 +25,7 @@ def admin_token():
     r = requests.post(f"{API}/auth/login", json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD})
     assert r.status_code == 200, f"Admin login failed: {r.status_code} {r.text}"
     data = r.json()
-    assert data["user"]["role"] == "admin"
+    assert data["user"]["role"] in ("admin", "account_owner")
     return data["token"]
 
 

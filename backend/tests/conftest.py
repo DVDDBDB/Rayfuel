@@ -68,6 +68,24 @@ def purge_tenant(token, email):
     except Exception:
         pass
 
+def upgrade_to_pro(account_id: str, plan_id: str = "pro"):
+    """Elevate a throwaway tenant to the Pro plan via super admin so tests can
+    exercise gated AI features. Requires SUPER_ADMIN creds to be valid."""
+    login_body = login(SUPER_ADMIN)
+    token = login_body["token"]
+    # If super admin has MFA enabled, complete challenge (test creds don't in preview)
+    r = requests.post(
+        f"{API}/super/accounts/{account_id}/subscription",
+        json={"plan_id": plan_id, "status": "active"},
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=60,
+    )
+    if r.status_code != 200:
+        pytest.fail(f"upgrade_to_pro failed: {r.status_code} {r.text[:300]}")
+    return r.json()
+
+
+
 
 @pytest.fixture(scope="class")
 def admin_token():

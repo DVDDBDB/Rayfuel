@@ -2,12 +2,13 @@ import { useEffect, useState } from "react";
 import { api, formatApiError } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import {
-  Users, KeyRound, UserPlus, Shield, ShieldOff, Trash2, Check, X, Loader2, RefreshCw, Mail, Lock, Fuel, Bell, BellOff, Send, Building2, UsersRound,
+  Users, KeyRound, UserPlus, Shield, ShieldOff, Trash2, Check, X, Loader2, RefreshCw, Mail, Lock, Fuel, Bell, BellOff, Send, Building2, UsersRound, Palette,
 } from "lucide-react";
 import { toast } from "sonner";
 import { isPushSupported, pushPermission, subscribeToPush, unsubscribeFromPush, sendTestPush, hasActiveSubscription } from "@/lib/push";
 import AccountPanel from "@/components/AccountPanel";
 import MembersPanel from "@/components/MembersPanel";
+import ThemeSwitcher from "@/components/ThemeSwitcher";
 
 export default function Settings() {
   const { user } = useAuth();
@@ -27,6 +28,9 @@ export default function Settings() {
       <div className="flex gap-1 border-b border-[#262626] overflow-x-auto">
         <TabBtn active={tab === "profile"} onClick={() => setTab("profile")} testid="settings-tab-account">
           <Lock size={14} /> Profile
+        </TabBtn>
+        <TabBtn active={tab === "theme"} onClick={() => setTab("theme")} testid="settings-tab-theme">
+          <Palette size={14} /> Theme
         </TabBtn>
         {isAdmin && (
           <>
@@ -50,6 +54,7 @@ export default function Settings() {
       </div>
 
       {tab === "profile" && <ProfilePanel />}
+      {tab === "theme" && <ThemeSwitcher />}
       {tab === "account" && isAdmin && <AccountPanel />}
       {tab === "members" && isAdmin && <MembersPanel />}
       {tab === "users" && isAdmin && <UsersPanel />}

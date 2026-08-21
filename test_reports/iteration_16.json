@@ -1,0 +1,37 @@
+{
+  "summary": "Iteration 16 backend-only verification of iteration-15 fixes. Ran the full pytest suite (all suites except legacy backend_test.py) in one go with pytest.ini defaults (-n 2 --dist loadscope): 142/142 pre-existing tests green, no regressions from plan-gating or TCO/green-km changes. Added a new suite /app/backend/tests/test_iter16_verify.py (7 tests, all passing) covering: TCO date-only vs ISO-Z purchase_date equivalence (months_owned > 12, insurance_amortised > 0, depreciation > 0), fallback to created_at when purchase_date missing, green-km-saved with out-of-order odometers (500/900/100 -> km=800 via max-min, money_saved >= 0), unified vehicle-timeline totals now including charging + charging_count + combined km, free-plan 402 upgrade gating for /ai/insights and /ai/annual-summary, shared monthly cap metering (seeded ai_usage to the pro ai_ask_limit -> insights/annual/ask all 402 with 'AI usage limit reached'), and a real Pro-plan /ai/insights 200 response shape (health_score, health_explanation, mileage_anomalies, duplicate_refuels ...) with usage logged. Grep confirmed _km_from_odometers is called from all three consumers (timeline line 3220, ownership_costs 3615, green_km_saved 3681). Total suite now 149 passed. Test data cleaned up via tests/cleanup_test_data.py (0 QA accounts left; 2 stray qa invitations remain from earlier iterations).",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "N/A (test data)", "issue": "cleanup_test_data.py reports 2 stray qa invitations that it does not delete - harmless leftover rows from earlier iterations, but cleanup script should purge invitations for deleted tenants"}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter16_verify.py",
+    "/app/test_reports/pytest/iter16_full.xml"
+  ],
+  "action_items": [
+    "No functional fixes required. Optional: split /app/backend/server.py (4186 lines) into routers/modules - it far exceeds the 700-line guideline and makes review/regression risk high.",
+    "Optional: have cleanup_test_data.py also purge orphaned invitations."
+  ],
+  "critical_code_review_comments": [
+    "server.py is 4186 lines - single-file monolith; recommend splitting reports/ai/admin routers into separate modules.",
+    "_months_since correctly handles date-only and naive datetimes; ownership_costs rounds months once before deriving years so returned numbers stay internally consistent - verified numerically.",
+    "_km_from_odometers max-min + initial_odometer fallback is shared by timeline/ownership_costs/green_km_saved (no duplication) - good DRY.",
+    "_check_ai_monthly_cap counts all ai_usage rows for the month regardless of 'kind', so ask/insights/annual truly share one budget - verified by seeding.",
+    "Frontend theme change (Crimson Track) and AskRayFuel testids were NOT verified (testing_type = backend only)."
+  ],
+  "updated_files": ["/app/backend/tests/test_iter16_verify.py"],
+  "success_rate": {"backend": "100% (149/149, legacy backend_test.py intentionally skipped)", "frontend": "not tested (backend-only request)"},
+  "seed_data_creation": "Throwaway tenants via /api/auth/signup (prefixes TCO16, TCO16B, GREEN16, TL16, AIG16, AIM16, AIS16), each with 1 TEST-16-* vehicle plus charging sessions; ai_usage rows seeded directly in Mongo and deleted in teardown. All tenants purged via /api/account/delete.",
+  "should_call_test_agent_after_fix": false,
+  "should_main_agent_self_test": true,
+  "test_credentials": "/app/memory/test_credentials.md (admin@fueltrack.app/admin123, superadmin@fueltrack.app/super123, rakesh@test.com/pass1234) - all valid, no MFA challenge in preview",
+  "context_for_next_testing_agent": "Full backend suite = 149 tests, all green (run: cd /app/backend && pytest tests/ --ignore=tests/backend_test.py). Legacy tests/backend_test.py still fails (~35) because it targets the default tenant which is on the Free plan with a 1-vehicle cap - documented and expected, not a regression. New iteration-16 assertions live in tests/test_iter16_verify.py; upgrade_to_pro(account_id) in conftest.py is the way to reach Pro-gated AI endpoints. Frontend (Crimson theme, AskRayFuel index testids, timeline charging badge) is still unverified by automation.",
+  "rca_of_the_issue": "No new defects found. One self-inflicted test failure occurred initially because my /ai/insights response-shape assertion guessed generic keys; the endpoint actually returns health_score/health_explanation/mileage_anomalies/duplicate_refuels/repeated_repairs/premature_wear - assertion corrected, no product change."
+}

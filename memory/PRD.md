@@ -62,6 +62,23 @@ See `/app/memory/test_credentials.md`.
 - ✅ New `accounts` collection. Every existing document (users, vehicles, refuels, service_*, vehicle_documents, notifications, push_subscriptions) got an `account_id` field via automatic startup migration.
 - ✅ **Default Account** created and all legacy data assigned to it. The seeded admin becomes the Default Account's `account_owner`.
 - ✅ JWT payload now carries `account_id` alongside `sub`, `email`, `role`. Login/signup both mint tenant-scoped tokens.
+
+## Iteration 20 (26 Feb 2026) — RayFuel Phase 4-7: EV + Timeline + Ownership + AI
+- ✅ EV / PHEV / Hybrid powertrain on Vehicle; new **charging_sessions** collection with full CRUD + tenant-scoped indexes; delete-vehicle cascades to charging.
+- ✅ **Vehicle Timeline** now merges Refuels + Charging + Services + Bills + Documents in one chronological table with a colour-coded event badge and per-kind range totals.
+- ✅ **Ownership Costs** (`/api/reports/ownership-costs/{id}`) splits Operating (fuel + charging + service) vs full TCO (adds amortised insurance + straight-line depreciation from purchase_price/purchase_date/insurance_annual/depreciation_pct_annual). Frontend `OwnershipCostsCard` on VehicleDetail with Operating ⇆ TCO toggle.
+- ✅ **Green km saved** (`/api/reports/green-km-saved`) — km, kWh, litres saved, kg CO₂ saved, ₹ saved per EV against a 18 km/l petrol baseline. Widget shown on Dashboard + Insights.
+- ✅ **Ask RayFuel** — `/api/ai/ask` grounded natural-language chat powered by **Claude Sonnet 5** via `emergentintegrations`; every answer cites `records_used[]` and stores the turn in `ai_conversations` (tenant-scoped). Frontend chat with a *View records used* expander is available on Dashboard, Insights and per-vehicle.
+- ✅ **AI vehicle insights** (`/api/ai/insights/{id}`) returns a strict JSON blob with health_score, health_explanation, mileage_anomalies, duplicate_refuels, repeated_repairs, premature_wear, cost_trend + service_interval_suggestion.
+- ✅ **AI annual summary** (`/api/ai/annual-summary/{id}?year=Y`) produces a plain-english markdown recap of the year.
+- ✅ **Subscription model** — extended `feature_flags`: `ai_ask`, `ai_insights`, `ai_annual_summary`, `ev_charging`, `tco_analytics`, `timeline_view`, `green_km_saved`, `themes`, `advanced_dashboard`, `fleet_reports`. Free / Pro / Business plans seeded and editable by super admin. `/ai/insights` + `/ai/annual-summary` gated behind their flags; a shared monthly cap (`ai_ask_limit`) meters ask + insights + annual across the whole month.
+- ✅ **Themes** — new `ThemeContext` + `ThemeSwitcher` shipping four dark themes (Command Orange, Midnight Blueprint, Forest Sport, Crimson Track). Persisted in localStorage.
+- ✅ **5-tab navigation** — Home / Garage / Add / Insights / Profile, with a lifted centre FAB on mobile and a redesigned Layout that lives on CSS variables so themes can re-skin the shell.
+- ✅ **AddHub** — one hub screen for Refuel / Charging / Service / Bill / Document, EV entry gated by `ev_charging`.
+- ✅ **Interactive Dashboard** — new View Reports + Insights CTAs and a persistent Log button; Green km saved + Ask RayFuel embedded.
+- ✅ Bug fixes from iteration_15 review — TCO no longer zeroes on `<input type=date>` values, green-km never shows a negative saving, Daylight theme (broken contrast) replaced by Crimson.
+- ✅ **Testing**: 149/149 backend tests green (`test_iter15_features`, `test_iter15_ai_cap`, `test_iter16_verify` + all iter11-14 regression suites). Frontend flows validated via Playwright screenshots.
+
 - ✅ Every response from `/auth/me` and login exposes `is_admin` + `is_super_admin` booleans so the frontend never has to enumerate role strings.
 - ✅ **6-role RBAC**: `super_admin`, `account_owner`, `account_admin`, `driver`, `viewer`, `accountant` (legacy `admin` → `account_owner`; legacy `user` → `driver`). `require_admin` now recognises owner + admin + super_admin.
 - ✅ New helper `scope(user, extra)` — one-line tenant-filter injection. Applied to all high-risk queries: `/vehicles`, `/refuels`, `/service-requests`, `/service-bills`, `/service-logs`, `/vehicle-documents`, `/reports/summary`, `/reports/economy`, `/reports/vehicle-service-summary`, `/reports/vehicle-timeline`, `/reports/routine-analysis`, `/reports/service-reminders`, `/documents/expiring`, `/documents/status`.

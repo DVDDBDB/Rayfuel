@@ -6,10 +6,14 @@ import {
 } from "recharts";
 import { ArrowUpRight, Fuel, TrendingDown, TrendingUp, Car, Plus, AlertTriangle, Sparkles, Award, MapPin, Wrench } from "lucide-react";
 import InsuranceExpiringCard from "@/components/InsuranceExpiringCard";
+import GreenKmSavedCard from "@/components/GreenKmSavedCard";
+import AskRayFuel from "@/components/AskRayFuel";
+import { useEntitlements } from "@/context/EntitlementsContext";
 
 const INR = (n) => `₹${(n ?? 0).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
 
 export default function Dashboard() {
+  const { flag } = useEntitlements();
   const [summary, setSummary] = useState(null);
   const [recent, setRecent] = useState([]);
   const [vehicles, setVehicles] = useState([]);
@@ -52,13 +56,20 @@ export default function Dashboard() {
             Real-time telemetry across every vehicle you refuel — spend, mileage, and the outliers to fix.
           </p>
         </div>
-        <div className="flex gap-3">
+        <div className="flex gap-2 flex-wrap">
+          <Link to="/reports" className="hidden sm:inline-flex items-center gap-2 border border-[color:var(--border-line,#262626)] px-3 py-2 text-xs font-bold uppercase tracking-wider text-[color:var(--text-secondary,#A3A3A3)] hover:text-white transition-colors" data-testid="dashboard-view-reports">
+            <TrendingUp size={12} /> View Reports
+          </Link>
+          <Link to="/insights" className="hidden sm:inline-flex items-center gap-2 border border-[color:var(--border-line,#262626)] px-3 py-2 text-xs font-bold uppercase tracking-wider text-[color:var(--text-secondary,#A3A3A3)] hover:text-white transition-colors" data-testid="dashboard-view-insights">
+            <Sparkles size={12} /> Insights
+          </Link>
           <Link
-            to="/new"
-            className="bg-[#FF5A1F] text-black px-5 py-3 font-bold inline-flex items-center gap-2 hover:bg-[#E04F1A] transition-colors duration-200"
-            data-testid="dashboard-new-refuel"
+            to="/add"
+            className="px-5 py-3 font-bold inline-flex items-center gap-2 transition-colors duration-200"
+            style={{ background: "var(--accent, #FF5A1F)", color: "var(--accent-fg, #000)" }}
+            data-testid="dashboard-add-log"
           >
-            <Plus size={16} /> New Refuel
+            <Plus size={16} /> Log
           </Link>
         </div>
       </div>
@@ -110,6 +121,12 @@ export default function Dashboard() {
 
       {/* Insurance expiring alerts (renders only if any policy is <= 30 days) */}
       <InsuranceExpiringCard />
+
+      {/* Green km saved — EV impact widget */}
+      {flag("green_km_saved") && <GreenKmSavedCard />}
+
+      {/* Ask RayFuel quick chat */}
+      {flag("ai_ask") && <AskRayFuel />}
 
       {/* Service reminders */}
       {reminders.filter((r) => r.status !== "ok").length > 0 && (

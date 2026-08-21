@@ -391,9 +391,16 @@ class VehicleIn(BaseModel):
     number: str
     name: str
     fuel_type: Literal["Petrol", "Diesel", "CNG", "EV", "CNG+Petrol"] = "Petrol"
+    powertrain: Literal["Petrol", "Diesel", "CNG", "Hybrid", "PHEV", "Electric"] = "Petrol"
     initial_odometer: float = 0
     service_interval_km: float = 10000
     service_interval_months: int = 6
+    # Ownership / TCO inputs (all optional — safe to omit)
+    purchase_price: Optional[float] = None
+    purchase_date: Optional[str] = None
+    insurance_annual: Optional[float] = None
+    depreciation_pct_annual: Optional[float] = 15.0
+    battery_capacity_kwh: Optional[float] = None  # for EV/PHEV
 
 
 class VehicleOut(VehicleIn):
@@ -805,6 +812,7 @@ async def delete_vehicle(vid: str, admin: dict = Depends(require_admin)):
     if r.deleted_count == 0:
         raise HTTPException(404, "Vehicle not found")
     await db.refuels.delete_many({"vehicle_id": vid, "account_id": aid})
+    await db.charging_sessions.delete_many({"vehicle_id": vid, "account_id": aid})
     await db.service_requests.delete_many({"vehicle_id": vid, "account_id": aid})
     await db.service_bills.delete_many({"vehicle_id": vid, "account_id": aid})
     await db.service_logs.delete_many({"vehicle_id": vid, "account_id": aid})
@@ -1270,6 +1278,139 @@ def _to_str(v):
         return None
     s = str(v).strip()
     return s or None
+
+
+# ---------- Charging Sessions (EV / PHEV) ----------
+class ChargingSessionIn(BaseModel):
+    vehicle_id: str
+    session_at: Optional[str] = None  # ISO datetime; defaults to now()
+    odometer: float
+    kwh: float
+    cost: float
+    location_type: Literal["home", "public"] = "home"
+    provider: Optional[str] = None
+    start_soc: Optional[float] = None
+    end_soc: Optional[float] = None
+    notes: Optional[str] = None
+
+
+class ChargingSessionOut(ChargingSessionIn):
+    id: str
+    user_id: str
+    created_at: str
+    km_since_last: Optional[float] = None
+    cost_per_kwh: Optional[float] = None
+    cost_per_km: Optional[float] = None
+    kwh_per_100km: Optional[float] = None
+
+
+async def _enrich_charging(c: dict) -> dict:
+    prev = await db.charging_sessions.find_one(
+        {"vehicle_id": c["vehicle_id"], "session_at": {"$lt": c["session_at"]}},
+        sort=[("session_at", -1)],
+    )
+    # Also consider prior refuel odometer for a mixed-fuel PHEV
+    prev_ref = await db.refuels.find_one(
+        {"vehicle_id": c["vehicle_id"], "refuelled_at": {"$lt": c["session_at"]}},
+        sort=[("refuelled_at", -1)],
+    )
+    prev_odo = None
+    if prev:
+        prev_odo = prev.get("odometer")
+    if prev_ref and (prev_odo is None or (prev_ref.get("odometer") or 0) > prev_odo):
+        prev_odo = prev_ref.get("odometer")
+    if prev_odo is None:
+        veh = await db.vehicles.find_one({"id": c["vehicle_id"]})
+        prev_odo = (veh or {}).get("initial_odometer")
+    km = None
+    if prev_odo is not None:
+        km = max(0.0, (c.get("odometer") or 0) - prev_odo)
+        c["km_since_last"] = round(km, 2) if km >= 0 else None
+    if c.get("kwh"):
+        c["cost_per_kwh"] = round((c.get("cost") or 0) / c["kwh"], 2) if c["kwh"] > 0 else None
+        if km and km > 0:
+            c["kwh_per_100km"] = round((c["kwh"] / km) * 100, 2)
+    if km and km > 0 and c.get("cost"):
+        c["cost_per_km"] = round(c["cost"] / km, 2)
+    return c
+
+
+@api.post("/charging", response_model=ChargingSessionOut)
+async def create_charging_session(data: ChargingSessionIn, user: dict = Depends(get_current_user)):
+    aid = user["account_id"]
+    if not await db.vehicles.find_one({"id": data.vehicle_id, "account_id": aid}):
+        raise HTTPException(400, "Vehicle not found")
+    when_iso = data.session_at or iso(now_utc())
+    doc = data.model_dump()
+    doc["session_at"] = when_iso
+    doc["id"] = str(uuid.uuid4())
+    doc["account_id"] = aid
+    doc["user_id"] = user["id"]
+    doc["created_at"] = iso(now_utc())
+    await db.charging_sessions.insert_one(doc)
+    doc.pop("_id", None)
+    return await _enrich_charging(doc)
+
+
+@api.get("/charging", response_model=List[ChargingSessionOut])
+async def list_charging_sessions(
+    vehicle_id: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    limit: int = 200,
+    user: dict = Depends(get_current_user),
+):
+    q: dict = dict(scope(user))
+    if vehicle_id:
+        q["vehicle_id"] = vehicle_id
+    if date_from or date_to:
+        r: dict = {}
+        if date_from:
+            r["$gte"] = date_from
+        if date_to:
+            r["$lte"] = (date_to + "T23:59:59Z") if len(date_to) == 10 else date_to
+        q["session_at"] = r
+    docs = await db.charging_sessions.find(q, {"_id": 0}).sort("session_at", -1).to_list(limit)
+    return [await _enrich_charging(d) for d in docs]
+
+
+class ChargingPatch(BaseModel):
+    vehicle_id: Optional[str] = None
+    session_at: Optional[str] = None
+    odometer: Optional[float] = None
+    kwh: Optional[float] = None
+    cost: Optional[float] = None
+    location_type: Optional[Literal["home", "public"]] = None
+    provider: Optional[str] = None
+    start_soc: Optional[float] = None
+    end_soc: Optional[float] = None
+    notes: Optional[str] = None
+
+
+@api.put("/charging/{cid}", response_model=ChargingSessionOut)
+async def update_charging_session(cid: str, data: ChargingPatch, user: dict = Depends(get_current_user)):
+    doc = await db.charging_sessions.find_one(scope(user, {"id": cid}))
+    if not doc:
+        raise HTTPException(404, "Charging session not found")
+    if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
+        raise HTTPException(403, "Not allowed")
+    patch = {k: v for k, v in data.model_dump().items() if v is not None}
+    if patch:
+        await db.charging_sessions.update_one(scope(user, {"id": cid}), {"$set": patch})
+    doc = await db.charging_sessions.find_one(scope(user, {"id": cid}), {"_id": 0})
+    return await _enrich_charging(doc)
+
+
+@api.delete("/charging/{cid}")
+async def delete_charging_session(cid: str, user: dict = Depends(get_current_user)):
+    doc = await db.charging_sessions.find_one(scope(user, {"id": cid}))
+    if not doc:
+        raise HTTPException(404, "Charging session not found")
+    if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
+        raise HTTPException(403, "Not allowed")
+    await db.charging_sessions.delete_one(scope(user, {"id": cid}))
+    return {"ok": True}
+
 
 
 # ---------- Service Requests ----------
@@ -1996,27 +2137,42 @@ DEFAULT_PLANS = [
         "vehicle_limit": 1, "member_limit": 5, "commercial_ok": False,
         "ai_ocr_limit": 30, "ai_ask_limit": 20, "storage_mb": 200,
         "export_enabled": True, "reports_enabled": True,
-        "feature_flags": {"ev_charging": True, "component_tracking": False, "vehicle_health": False},
+        "feature_flags": {
+            "ev_charging": True, "component_tracking": False, "vehicle_health": False,
+            "ai_ask": True, "ai_insights": False, "ai_annual_summary": False,
+            "tco_analytics": True, "timeline_view": True, "green_km_saved": True,
+            "themes": True, "advanced_dashboard": False,
+        },
         "is_default": True, "active": True,
     },
     {
         "id": "pro",
-        "name": "FuelTrack Pro",
+        "name": "RayFuel Pro",
         "price_monthly": 299, "price_annual": 2999, "currency": "INR", "tax_pct": 18, "trial_days": 14,
         "vehicle_limit": 5, "member_limit": 20, "commercial_ok": False,
         "ai_ocr_limit": 500, "ai_ask_limit": 300, "storage_mb": 2048,
         "export_enabled": True, "reports_enabled": True,
-        "feature_flags": {"ev_charging": True, "component_tracking": True, "vehicle_health": True},
+        "feature_flags": {
+            "ev_charging": True, "component_tracking": True, "vehicle_health": True,
+            "ai_ask": True, "ai_insights": True, "ai_annual_summary": True,
+            "tco_analytics": True, "timeline_view": True, "green_km_saved": True,
+            "themes": True, "advanced_dashboard": True,
+        },
         "is_default": False, "active": True,
     },
     {
         "id": "business",
-        "name": "FuelTrack Business",
+        "name": "RayFuel Business",
         "price_monthly": 999, "price_annual": 9999, "currency": "INR", "tax_pct": 18, "trial_days": 30,
         "vehicle_limit": 50, "member_limit": 20, "commercial_ok": True,
         "ai_ocr_limit": 5000, "ai_ask_limit": 3000, "storage_mb": 10240,
         "export_enabled": True, "reports_enabled": True,
-        "feature_flags": {"ev_charging": True, "component_tracking": True, "vehicle_health": True, "fleet_reports": True},
+        "feature_flags": {
+            "ev_charging": True, "component_tracking": True, "vehicle_health": True,
+            "ai_ask": True, "ai_insights": True, "ai_annual_summary": True,
+            "tco_analytics": True, "timeline_view": True, "green_km_saved": True,
+            "themes": True, "advanced_dashboard": True, "fleet_reports": True,
+        },
         "is_default": False, "active": True,
     },
 ]
@@ -2969,6 +3125,15 @@ async def vehicle_timeline(
     refuels = await db.refuels.find(scope(user, refuels_q), {"_id": 0}).to_list(5000)
     logs = await db.service_logs.find(scope(user, logs_q), {"_id": 0}).to_list(5000)
     bills = await db.service_bills.find(scope(user, bills_q), {"_id": 0}).to_list(5000)
+    charging_q = {"vehicle_id": vehicle_id}
+    if range_q:
+        charging_q["session_at"] = range_q
+    charging = await db.charging_sessions.find(scope(user, charging_q), {"_id": 0}).to_list(5000)
+    # Also include documents (RC, insurance, PUC) on the timeline
+    docs_q = {"vehicle_id": vehicle_id}
+    if range_q:
+        docs_q["uploaded_at"] = range_q
+    documents = await db.vehicle_documents.find(scope(user, docs_q), {"_id": 0}).to_list(2000)
     # Include approved/completed service_requests as timeline events (new-style logs)
     req_q = {"vehicle_id": vehicle_id, "status": {"$in": ["approved", "completed"]}}
     if range_q:
@@ -3018,6 +3183,26 @@ async def vehicle_timeline(
             "items_count": len(b.get("items") or []),
             "id": b.get("id"),
         })
+    for c in charging:
+        events.append({
+            "kind": "charging",
+            "date": c.get("session_at"),
+            "odometer": c.get("odometer"),
+            "amount": c.get("cost") or 0,
+            "title": f"{(c.get('kwh') or 0):.1f} kWh · {c.get('location_type', 'home').title()}",
+            "detail": c.get("provider"),
+            "id": c.get("id"),
+        })
+    for d in documents:
+        events.append({
+            "kind": "document",
+            "date": d.get("uploaded_at"),
+            "odometer": None,
+            "amount": 0,
+            "title": (d.get("doc_type") or "doc").upper() + " uploaded",
+            "detail": d.get("ocr_summary"),
+            "id": d.get("id"),
+        })
     # Sort
     if sort == "odometer":
         events.sort(key=lambda e: (e.get("odometer") is None, e.get("odometer") or 0, e.get("date") or ""))
@@ -3025,23 +3210,25 @@ async def vehicle_timeline(
         events.sort(key=lambda e: e.get("date") or "")
 
     total_fuel = sum((r.get("amount") or 0) for r in refuels)
+    total_charging = sum((c.get("cost") or 0) for c in charging)
     total_service = sum((b.get("total_amount") or 0) for b in bills)
-    total_amount = total_fuel + total_service
-    # km driven within window
-    if len(refuels) >= 2:
-        sorted_r = sorted(refuels, key=lambda x: x.get("refuelled_at") or "")
-        total_km = max(0, (sorted_r[-1].get("odometer") or 0) - (sorted_r[0].get("odometer") or 0))
-    else:
-        total_km = 0
+    total_amount = total_fuel + total_charging + total_service
+    # km driven within window (combine refuel + charging odometer readings)
+    all_odo = [(r.get("refuelled_at") or "", r.get("odometer") or 0) for r in refuels]
+    all_odo += [(c.get("session_at") or "", c.get("odometer") or 0) for c in charging]
+    veh_for_km = await db.vehicles.find_one(scope(user, {"id": vehicle_id}), {"_id": 0, "initial_odometer": 1}) or {}
+    total_km = _km_from_odometers(all_odo, veh_for_km.get("initial_odometer"))
     return {
         "vehicle_id": vehicle_id,
         "events": events,
         "totals": {
             "fuel": round(total_fuel, 2),
+            "charging": round(total_charging, 2),
             "service": round(total_service, 2),
             "total": round(total_amount, 2),
             "km": round(total_km, 2),
             "refuel_count": len(refuels),
+            "charging_count": len(charging),
             "log_count": len(logs),
             "bill_count": len(bills),
             "cost_per_km": round(total_amount / total_km, 2) if total_km > 0 else None,
@@ -3367,6 +3554,403 @@ async def weekly_recap(user: dict = Depends(get_current_user)):
     }
 
 
+# ---------- Ownership Costs (Operating vs full TCO) ----------
+def _months_since(iso_str: Optional[str], now: datetime) -> float:
+    if not iso_str:
+        return 0.0
+    s = iso_str.strip()
+    # date-only (YYYY-MM-DD) -> treat as midnight UTC
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        try:
+            d = datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return 0.0
+    else:
+        try:
+            d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except ValueError:
+            return 0.0
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=timezone.utc)
+    return max(0.0, (now - d).days / 30.4375)
+
+
+def _km_from_odometers(events: list[tuple[str, float]], initial_odometer: Optional[float] = None) -> float:
+    """Return km driven from a list of (iso_date, odometer_reading) events.
+    Uses max−min so mis-typed or out-of-order readings don't collapse to 0.
+    Falls back to (max_odo − initial_odometer) when there is only one event
+    but the vehicle has a starting odometer set."""
+    odos = [o for _, o in events if o is not None and o >= 0]
+    if len(odos) >= 2:
+        km = max(odos) - min(odos)
+        if km > 0:
+            return km
+    if odos and initial_odometer is not None and initial_odometer >= 0:
+        return max(0.0, max(odos) - float(initial_odometer))
+    return 0.0
+
+
+
+@api.get("/reports/ownership-costs/{vehicle_id}")
+async def ownership_costs(vehicle_id: str, user: dict = Depends(get_current_user)):
+    """Split ownership costs into Operating (fuel + charging + service) and
+    full TCO (adds amortised insurance + depreciation) for a single vehicle."""
+    veh = await db.vehicles.find_one(scope(user, {"id": vehicle_id}), {"_id": 0})
+    if not veh:
+        raise HTTPException(404, "Vehicle not found")
+    refuels = await db.refuels.find(scope(user, {"vehicle_id": vehicle_id}), {"_id": 0}).sort("refuelled_at", 1).to_list(50000)
+    charging = await db.charging_sessions.find(scope(user, {"vehicle_id": vehicle_id}), {"_id": 0}).sort("session_at", 1).to_list(50000)
+    bills = await db.service_bills.find(scope(user, {"vehicle_id": vehicle_id}), {"_id": 0}).to_list(50000)
+
+    total_fuel = round(sum((r.get("amount") or 0) for r in refuels), 2)
+    total_charging = round(sum((c.get("cost") or 0) for c in charging), 2)
+    total_service = round(sum((b.get("total_amount") or 0) for b in bills), 2)
+
+    # km driven — from combined odometer readings (max-min with initial fallback)
+    odo_events: list[tuple[str, float]] = []
+    for r in refuels:
+        odo_events.append((r.get("refuelled_at") or "", r.get("odometer") or 0))
+    for c in charging:
+        odo_events.append((c.get("session_at") or "", c.get("odometer") or 0))
+    total_km = _km_from_odometers(odo_events, veh.get("initial_odometer"))
+
+    operating = round(total_fuel + total_charging + total_service, 2)
+    ownership_months = _months_since(veh.get("purchase_date") or veh.get("created_at"), now_utc())
+    # Round months once so downstream numbers stay internally consistent with
+    # what the API returns to the client (avoids "insurance = 51318 but months*rate = 51400").
+    months_rounded = round(ownership_months, 1)
+    years_owned = months_rounded / 12.0
+    insurance_annual = float(veh.get("insurance_annual") or 0)
+    insurance_amortised = round(insurance_annual * years_owned, 2)
+    purchase_price = float(veh.get("purchase_price") or 0)
+    depr_pct = float(veh.get("depreciation_pct_annual") or 15.0)
+    depreciation = round(purchase_price * (depr_pct / 100.0) * years_owned, 2) if purchase_price else 0.0
+
+    tco_total = round(operating + insurance_amortised + depreciation, 2)
+    operating_per_km = round(operating / total_km, 2) if total_km > 0 else None
+    tco_per_km = round(tco_total / total_km, 2) if total_km > 0 else None
+    return {
+        "vehicle_id": vehicle_id,
+        "km": round(total_km, 2),
+        "months_owned": months_rounded,
+        "operating": {
+            "fuel": total_fuel,
+            "charging": total_charging,
+            "service": total_service,
+            "total": operating,
+            "cost_per_km": operating_per_km,
+        },
+        "tco": {
+            "operating": operating,
+            "insurance_amortised": insurance_amortised,
+            "depreciation": depreciation,
+            "total": tco_total,
+            "cost_per_km": tco_per_km,
+        },
+        "inputs": {
+            "purchase_price": purchase_price or None,
+            "purchase_date": veh.get("purchase_date"),
+            "insurance_annual": insurance_annual or None,
+            "depreciation_pct_annual": depr_pct,
+        },
+    }
+
+
+# ---------- Green km saved (EV emissions savings) ----------
+@api.get("/reports/green-km-saved")
+async def green_km_saved(user: dict = Depends(get_current_user)):
+    """Compute km driven on electric power per EV vehicle and the estimated
+    petrol litres + CO2 kg saved vs. an average petrol car (18 km/l, 2.31 kg CO2/L).
+    Also returns the equivalent fuel-cost saved using the tenant's stored petrol rate."""
+    vehicles = await db.vehicles.find(scope(user), {"_id": 0}).to_list(1000)
+    ev_vehicles = [v for v in vehicles if (v.get("powertrain") or v.get("fuel_type")) in ("Electric", "PHEV", "Hybrid", "EV")]
+    if not ev_vehicles:
+        return {"vehicles": [], "totals": {"km": 0, "kwh": 0, "co2_kg_saved": 0, "litres_saved": 0, "money_saved": 0}}
+    # Reference petrol rate + baseline
+    settings = await db.settings.find_one({"key": "fuel_prices"}, {"_id": 0})
+    petrol_rate = float(((settings or {}).get("value") or DEFAULT_FUEL_PRICES).get("Petrol") or 100)
+    BASELINE_KMPL = 18.0
+    KG_CO2_PER_LITRE = 2.31
+    KG_CO2_PER_KWH = 0.82  # India grid average (worst case)
+    out = []
+    for v in ev_vehicles:
+        sessions = await db.charging_sessions.find(scope(user, {"vehicle_id": v["id"]}), {"_id": 0}).sort("session_at", 1).to_list(5000)
+        total_kwh = sum((s.get("kwh") or 0) for s in sessions)
+        refs = await db.refuels.find(scope(user, {"vehicle_id": v["id"]}), {"_id": 0}).sort("refuelled_at", 1).to_list(5000)
+        odo = [(s.get("session_at") or "", s.get("odometer") or 0) for s in sessions] + [(r.get("refuelled_at") or "", r.get("odometer") or 0) for r in refs]
+        km = _km_from_odometers(odo, v.get("initial_odometer"))
+        litres_would = km / BASELINE_KMPL if km > 0 else 0
+        co2_petrol = litres_would * KG_CO2_PER_LITRE
+        co2_actual = total_kwh * KG_CO2_PER_KWH
+        co2_saved = max(0.0, co2_petrol - co2_actual)
+        raw_money = litres_would * petrol_rate - sum((s.get("cost") or 0) for s in sessions)
+        money_saved = round(max(0.0, raw_money), 2)
+        out.append({
+            "vehicle_id": v["id"],
+            "number": v.get("number"),
+            "name": v.get("name"),
+            "powertrain": v.get("powertrain") or v.get("fuel_type"),
+            "km": round(km, 2),
+            "kwh": round(total_kwh, 2),
+            "litres_saved": round(litres_would, 2),
+            "co2_kg_saved": round(co2_saved, 2),
+            "money_saved": money_saved,
+        })
+    totals = {
+        "km": round(sum(x["km"] for x in out), 2),
+        "kwh": round(sum(x["kwh"] for x in out), 2),
+        "co2_kg_saved": round(sum(x["co2_kg_saved"] for x in out), 2),
+        "litres_saved": round(sum(x["litres_saved"] for x in out), 2),
+        "money_saved": round(sum(x["money_saved"] for x in out), 2),
+    }
+    return {"vehicles": out, "totals": totals, "petrol_rate": petrol_rate, "baseline_kmpl": BASELINE_KMPL}
+
+
+# ---------- AI helper (Claude Sonnet 5 via EMERGENT_LLM_KEY) ----------
+async def _ai_chat(system: str, prompt: str, session_prefix: str = "ai") -> str:
+    """Send a single turn (no history) to Claude Sonnet 5 via the Emergent LLM key.
+    Returns raw text. Used for structured JSON insight tasks and grounded QA."""
+    key = os.environ.get("EMERGENT_LLM_KEY", "").strip()
+    if not key:
+        raise HTTPException(503, "AI is not configured (missing EMERGENT_LLM_KEY)")
+    try:
+        from emergentintegrations.llm.chat import LlmChat, UserMessage
+    except Exception as e:
+        raise HTTPException(503, f"AI library unavailable: {e}")
+    chat = LlmChat(
+        api_key=key,
+        session_id=f"{session_prefix}-{uuid.uuid4()}",
+        system_message=system,
+    ).with_model("anthropic", "claude-sonnet-5")
+    reply = await chat.send_message(UserMessage(text=prompt))
+    return reply if isinstance(reply, str) else str(reply)
+
+
+async def _check_ai_ask_limit(user: dict) -> None:
+    if is_super_admin(user):
+        return
+    plan = await _get_plan_for_account(user["account_id"])
+    limit = int(plan.get("ai_ask_limit") or 0)
+    if limit <= 0:
+        raise HTTPException(402, f"Your {plan.get('name', 'plan')} does not include AI Ask. Upgrade to enable.")
+    # count month-to-date usage
+    month_start = now_utc().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    used = await db.ai_usage.count_documents({
+        "account_id": user["account_id"],
+        "kind": "ask",
+        "created_at": {"$gte": iso(month_start)},
+    })
+    if used >= limit:
+        raise HTTPException(402, f"AI Ask limit reached ({limit}/month). Upgrade for more.")
+
+
+async def _require_feature(user: dict, flag_key: str, name: str) -> dict:
+    """Raise 402 unless the caller's plan has feature_flags[flag_key] enabled.
+    Returns the resolved plan doc for callers that also want limits."""
+    if is_super_admin(user):
+        return await _get_plan_for_account(user.get("account_id")) or {}
+    plan = await _get_plan_for_account(user["account_id"])
+    if not (plan.get("feature_flags") or {}).get(flag_key):
+        raise HTTPException(402, f"{name} is not included in the {plan.get('name', 'current')} plan. Upgrade to enable.")
+    return plan
+
+
+async def _check_ai_monthly_cap(user: dict, kind: str) -> None:
+    """Share the ai_ask_limit budget across all AI kinds (ask/insights/annual)."""
+    if is_super_admin(user):
+        return
+    plan = await _get_plan_for_account(user["account_id"])
+    limit = int(plan.get("ai_ask_limit") or 0)
+    if limit <= 0:
+        raise HTTPException(402, "AI is not included in your plan.")
+    month_start = now_utc().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    used = await db.ai_usage.count_documents({
+        "account_id": user["account_id"],
+        "created_at": {"$gte": iso(month_start)},
+    })
+    if used >= limit:
+        raise HTTPException(402, f"AI usage limit reached ({limit}/month). Upgrade for more.")
+
+
+async def _log_ai_usage(user: dict, kind: str, tokens_in: int = 0, tokens_out: int = 0) -> None:
+    try:
+        await db.ai_usage.insert_one({
+            "id": str(uuid.uuid4()),
+            "account_id": user.get("account_id"),
+            "user_id": user["id"],
+            "kind": kind,
+            "tokens_in": tokens_in,
+            "tokens_out": tokens_out,
+            "created_at": iso(now_utc()),
+        })
+    except Exception as e:
+        logger.warning("ai_usage insert failed: %s", e)
+
+
+def _serialise_context(records: dict, max_records_per_kind: int = 25) -> str:
+    """Compact-serialise tenant records into a prompt block. Truncates each list."""
+    lines = []
+    for k, docs in records.items():
+        if not docs:
+            continue
+        lines.append(f"## {k.upper()} ({len(docs)})")
+        for d in docs[:max_records_per_kind]:
+            d = {kk: vv for kk, vv in d.items() if kk not in {"_id", "account_id", "user_id", "created_at", "receipt_path", "bill_path", "file_path", "ocr_fields"} and vv is not None}
+            lines.append(json.dumps(d, default=str, ensure_ascii=False)[:400])
+        if len(docs) > max_records_per_kind:
+            lines.append(f"... ({len(docs) - max_records_per_kind} more truncated)")
+    return "\n".join(lines) or "(no records)"
+
+
+async def _gather_vehicle_context(user: dict, vehicle_id: Optional[str] = None) -> tuple[dict, list[dict]]:
+    """Fetch tenant-scoped records + return (context_dict, records_used[] for citation)."""
+    q_v = scope(user, {"id": vehicle_id}) if vehicle_id else scope(user)
+    vehicles = await db.vehicles.find(q_v, {"_id": 0}).to_list(50 if not vehicle_id else 1)
+    if not vehicles:
+        return {}, []
+    vids = [v["id"] for v in vehicles]
+    refuels = await db.refuels.find(scope(user, {"vehicle_id": {"$in": vids}}), {"_id": 0}).sort("refuelled_at", -1).limit(50).to_list(50)
+    charging = await db.charging_sessions.find(scope(user, {"vehicle_id": {"$in": vids}}), {"_id": 0}).sort("session_at", -1).limit(50).to_list(50)
+    bills = await db.service_bills.find(scope(user, {"vehicle_id": {"$in": vids}}), {"_id": 0}).sort("date", -1).limit(50).to_list(50)
+    logs = await db.service_logs.find(scope(user, {"vehicle_id": {"$in": vids}}), {"_id": 0}).sort("date", -1).limit(50).to_list(50)
+    reqs = await db.service_requests.find(scope(user, {"vehicle_id": {"$in": vids}}), {"_id": 0}).sort("created_at", -1).limit(50).to_list(50)
+    documents = await db.vehicle_documents.find(scope(user, {"vehicle_id": {"$in": vids}}), {"_id": 0}).sort("uploaded_at", -1).limit(30).to_list(30)
+    ctx = {"vehicles": vehicles, "refuels": refuels, "charging": charging, "service_bills": bills, "service_logs": logs, "service_requests": reqs, "documents": documents}
+    # records_used for citation
+    records_used = []
+    for kind, docs in ctx.items():
+        for d in docs[:5]:
+            records_used.append({"kind": kind, "id": d.get("id"), "date": d.get("refuelled_at") or d.get("session_at") or d.get("date") or d.get("created_at") or d.get("uploaded_at"), "amount": d.get("amount") or d.get("cost") or d.get("total_amount")})
+    return ctx, records_used
+
+
+class AskIn(BaseModel):
+    question: str
+    vehicle_id: Optional[str] = None
+
+
+@api.post("/ai/ask")
+async def ai_ask(data: AskIn, user: dict = Depends(get_current_user)):
+    await _check_ai_ask_limit(user)
+    question = (data.question or "").strip()
+    if not question:
+        raise HTTPException(400, "Question is required")
+    ctx, records_used = await _gather_vehicle_context(user, data.vehicle_id)
+    if not ctx.get("vehicles"):
+        raise HTTPException(404, "No vehicle records available to ground the answer")
+    ctx_block = _serialise_context(ctx)
+    system = (
+        "You are RayFuel's fleet analyst. Answer the user's question STRICTLY using the JSON records "
+        "provided in the CONTEXT block below. If the records do not contain enough information, say "
+        "'I don't have enough data to answer that yet.' Never invent numbers. Prefer bullet points "
+        "and short sentences. Currency is INR (₹). Fuel efficiency is km/l unless the vehicle is EV. "
+        "End every answer with a one-line takeaway."
+    )
+    prompt = f"CONTEXT (all belong to the user's tenant):\n{ctx_block}\n\nQUESTION: {question}"
+    try:
+        text = await _ai_chat(system, prompt, session_prefix="ask")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Ask RayFuel failed")
+        raise HTTPException(502, f"AI request failed: {e}")
+    # Persist the turn for history
+    turn = {
+        "id": str(uuid.uuid4()),
+        "account_id": user["account_id"],
+        "user_id": user["id"],
+        "vehicle_id": data.vehicle_id,
+        "question": question,
+        "answer": text,
+        "records_used": records_used,
+        "created_at": iso(now_utc()),
+    }
+    await db.ai_conversations.insert_one(turn)
+    await _log_ai_usage(user, "ask")
+    turn.pop("_id", None)
+    return turn
+
+
+@api.get("/ai/history")
+async def ai_history(vehicle_id: Optional[str] = None, limit: int = 20, user: dict = Depends(get_current_user)):
+    q: dict = dict(scope(user))
+    if vehicle_id:
+        q["vehicle_id"] = vehicle_id
+    docs = await db.ai_conversations.find(q, {"_id": 0}).sort("created_at", -1).limit(limit).to_list(limit)
+    return list(reversed(docs))
+
+
+@api.get("/ai/insights/{vehicle_id}")
+async def ai_vehicle_insights(vehicle_id: str, user: dict = Depends(get_current_user)):
+    """Structured JSON insights per vehicle: anomalies, repeated repairs, wear
+    hints, duplicate refuels, cost trend + a plain-english health explanation."""
+    if not await db.vehicles.find_one(scope(user, {"id": vehicle_id})):
+        raise HTTPException(404, "Vehicle not found")
+    await _require_feature(user, "ai_insights", "AI Insights")
+    await _check_ai_monthly_cap(user, "insights")
+    ctx, records_used = await _gather_vehicle_context(user, vehicle_id)
+    ctx_block = _serialise_context(ctx, max_records_per_kind=40)
+    system = (
+        "You are RayFuel's diagnostic engine. Analyse ONLY the JSON records provided and return a "
+        "SINGLE minified JSON object (no markdown fences, no commentary) with exactly these keys:\n"
+        "  health_score (integer 0-100),\n"
+        "  health_explanation (<=2 short sentences),\n"
+        "  mileage_anomalies (array of {date, km_per_l, note}),\n"
+        "  duplicate_refuels (array of {ids: [..], reason}),\n"
+        "  repeated_repairs (array of {component, count, months_between, note}),\n"
+        "  premature_wear (array of {component, evidence}),\n"
+        "  cost_trend (one of 'improving','stable','worsening') and cost_trend_note,\n"
+        "  service_interval_suggestion (string).\n"
+        "Use empty arrays if there is no signal. Never invent components not present in the data."
+    )
+    prompt = f"CONTEXT:\n{ctx_block}"
+    try:
+        text = await _ai_chat(system, prompt, session_prefix="insights")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Insights failed")
+        raise HTTPException(502, f"AI request failed: {e}")
+    parsed = _extract_json_block(text) or {}
+    parsed["vehicle_id"] = vehicle_id
+    parsed["records_used"] = records_used
+    await _log_ai_usage(user, "insights")
+    return parsed
+
+
+@api.get("/ai/annual-summary/{vehicle_id}")
+async def ai_annual_summary(vehicle_id: str, year: Optional[int] = None, user: dict = Depends(get_current_user)):
+    if not await db.vehicles.find_one(scope(user, {"id": vehicle_id})):
+        raise HTTPException(404, "Vehicle not found")
+    await _require_feature(user, "ai_annual_summary", "AI Annual Summary")
+    await _check_ai_monthly_cap(user, "annual")
+    y = int(year or now_utc().year)
+    ys, ye = f"{y}-01-01", f"{y}-12-31T23:59:59Z"
+    refuels = await db.refuels.find(scope(user, {"vehicle_id": vehicle_id, "refuelled_at": {"$gte": ys, "$lte": ye}}), {"_id": 0}).to_list(50000)
+    charging = await db.charging_sessions.find(scope(user, {"vehicle_id": vehicle_id, "session_at": {"$gte": ys, "$lte": ye}}), {"_id": 0}).to_list(50000)
+    bills = await db.service_bills.find(scope(user, {"vehicle_id": vehicle_id, "date": {"$gte": ys, "$lte": ye}}), {"_id": 0}).to_list(50000)
+    logs = await db.service_logs.find(scope(user, {"vehicle_id": vehicle_id, "date": {"$gte": ys, "$lte": ye}}), {"_id": 0}).to_list(50000)
+    ctx = {"refuels": refuels, "charging": charging, "service_bills": bills, "service_logs": logs}
+    ctx_block = _serialise_context(ctx, max_records_per_kind=60)
+    system = (
+        "You are RayFuel's annual reviewer. Read the JSON records for a SINGLE calendar year and "
+        "return short (<= 6 sentence) plain-english recap in markdown covering: total km, fuel/charging spend, "
+        "service spend, average km/l (or kWh/100km), most-repaired component if any, and one thing the owner "
+        "could improve next year. Never invent numbers not visible in the data."
+    )
+    prompt = f"YEAR: {y}\nCONTEXT:\n{ctx_block}"
+    try:
+        text = await _ai_chat(system, prompt, session_prefix="annual")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"AI request failed: {e}")
+    await _log_ai_usage(user, "annual_summary")
+    return {"vehicle_id": vehicle_id, "year": y, "markdown": text, "records_used": len(refuels) + len(charging) + len(bills) + len(logs)}
+
+
+
+
 # ---------- Startup ----------
 @app.on_event("startup")
 async def on_start():
@@ -3381,6 +3965,11 @@ async def on_start():
     await db.vehicles.create_index([("account_id", 1), ("number", 1)], unique=True)
     await db.refuels.create_index("id", unique=True)
     await db.refuels.create_index([("vehicle_id", 1), ("refuelled_at", -1)])
+    await db.charging_sessions.create_index("id", unique=True)
+    await db.charging_sessions.create_index([("account_id", 1), ("vehicle_id", 1), ("session_at", -1)])
+    await db.ai_conversations.create_index("id", unique=True)
+    await db.ai_conversations.create_index([("account_id", 1), ("created_at", -1)])
+    await db.ai_usage.create_index([("account_id", 1), ("created_at", -1)])
     await db.password_resets.create_index("id", unique=True)
     await db.password_resets.create_index("email")
     await db.settings.create_index("key", unique=True)
@@ -3409,10 +3998,19 @@ async def on_start():
     await db.audit_events.create_index([("actor_user_id", 1), ("created_at", -1)])
     await db.plans.create_index("id", unique=True)
     await db.subscriptions.create_index("account_id", unique=True)
-    # Seed default plans (idempotent)
+    # Seed default plans: insert once, then refresh feature_flags on every startup
+    # so newly-added feature flags land on existing tenants without wiping super-admin edits.
     for p in DEFAULT_PLANS:
         p = {**p, "updated_at": iso(now_utc())}
         await db.plans.update_one({"id": p["id"]}, {"$setOnInsert": p}, upsert=True)
+        # Merge new feature flags into existing plans without overwriting super-admin-tweaked keys
+        existing = await db.plans.find_one({"id": p["id"]}, {"_id": 0, "feature_flags": 1})
+        merged = dict(p["feature_flags"])
+        merged.update((existing or {}).get("feature_flags") or {})
+        # Ensure new flags default to the value from DEFAULT_PLANS if missing
+        for k, v in p["feature_flags"].items():
+            merged.setdefault(k, v)
+        await db.plans.update_one({"id": p["id"]}, {"$set": {"feature_flags": merged}})
     # seed default fuel prices
     if not await db.settings.find_one({"key": "fuel_prices"}):
         await db.settings.insert_one({

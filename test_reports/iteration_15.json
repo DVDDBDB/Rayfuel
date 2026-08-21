@@ -1,0 +1,70 @@
+{
+  "summary": "Iteration 15 e2e testing (backend + frontend). Ran full pytest suite (201 tests): iteration-14 tenant-isolation/security suites are 100% green (139 passed, 0 failed outside the legacy file). Added 22 new backend tests for EV charging CRUD, timeline, ownership/TCO, green-km, entitlements, Ask RayFuel + insights + annual summary, free-plan 402 cap and vehicle-delete cascade — all pass except 3 xfail-documented defects. Frontend flows verified live: login, 5-tab nav (desktop + mobile tab bar), AddHub 5 quick-capture cards, Add Charging form submit (session persisted, toast shown), Ask RayFuel answer with records_used citation chip + expandable record list, vehicle detail OwnershipCostsCard Operating/TCO tab switching, unified timeline showing CHARGING event, theme switcher (4 themes, applies + persists across reload). Found 2 HIGH backend math/parsing bugs (TCO always 0 with the UI's date-only purchase_date; km=0 + negative 'money saved' in green-km) and a HIGH theme-contrast regression on the Daylight theme.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "GET /api/reports/ownership-costs/{vehicle_id}", "issue": "TCO insurance_amortised + depreciation are ALWAYS 0 when purchase_date is date-only ('2024-01-15'), which is exactly what the UI's <input type=date> sends. _months_since() does datetime.fromisoformat('2024-01-15') -> naive datetime, subtracting from tz-aware now_utc() raises TypeError which is swallowed by the bare except -> months_owned=0. Verified: same vehicle with '2025-01-01T00:00:00Z' returns months_owned=19.6, depreciation=176525.67. Fix: attach timezone.utc when the parsed datetime is naive.", "priority": "HIGH"},
+      {"endpoint": "GET /api/reports/green-km-saved", "issue": "km is computed as (odometer of last event by date - odometer of first event by date) and requires >=2 odometer rows, with no initial_odometer fallback (ownership-costs has one). With a single charging session km=0 -> litres_saved=0 and money_saved becomes NEGATIVE (UI rendered 'Estimated \u20b9-300 saved on fuel'). Non-monotonic/mis-typed odometers also collapse km to 0 (max(0, negative)). Fix: use max(odo)-min(odo) with initial_odometer fallback and floor money_saved at 0.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "GET /api/ai/insights/{vehicle_id}, GET /api/ai/annual-summary/{vehicle_id}", "issue": "No entitlement/limit gate at all: a FREE-plan tenant (ai_insights=false, ai_annual_summary=false) gets a full 200 response. Neither endpoint calls _check_ai_ask_limit either, so these AI calls are unmetered. Frontend gates it visually only. Documented as xfail test."},
+      {"endpoint": "GET /api/reports/ownership-costs/{id} + /api/reports/vehicle-timeline/{id}", "issue": "Duplicated km/odometer aggregation logic in 3 places (timeline, ownership-costs, green-km) with 3 slightly different fallbacks -> inconsistent numbers for the same vehicle (timeline/ownership said 300 km, green-km said 0 km). Extract one helper."},
+      {"endpoint": "PUT /api/vehicles/{vid}", "issue": "Full-replace semantics (422 'number required' on a partial body) and unsent optional fields are wiped (purchase_price/insurance cleared when omitted). No PATCH endpoint for the new ownership fields."},
+      {"endpoint": "POST /api/vehicles (legacy tenant)", "issue": "Grandfathered legacy tenant 'default' (admin@fueltrack.app) already owns 6 vehicles but is on the Free plan (vehicle_limit=1), so every new vehicle POST returns 402. This is what breaks 35 legacy tests in backend_test.py; also a real product/grandfathering concern."},
+      {"endpoint": "GET /api/charging enrichment", "issue": "_enrich_charging()/prev-lookup queries omit account_id (query by vehicle_id only). Safe today because vehicle_id is a UUID, but it deviates from the scope(user) pattern used everywhere else."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "ThemeSwitcher / Layout / Dashboard / Settings", "issue": "Daylight (light) theme is unusable: active nav item + active settings tab render with hardcoded text-white on a light background (computed nav-profile color rgb(255,255,255) on rgb(241,245,249)) -> labels invisible; Dashboard cards stay dark (#121212 hardcoded) while text switches to dark theme vars -> unreadable headings. Dashboard.jsx has 89 hardcoded hex colours vs 6 var() usages, Settings.jsx has 119 hardcoded hex and 0 var() usages.", "selector": "[data-testid=\"theme-option-daylight\"], [data-testid=\"nav-profile\"], [data-testid=\"settings-tab-theme\"]", "priority": "HIGH"},
+      {"component": "GreenKmSavedCard", "issue": "Displays 'Estimated \u20b9-300 saved on fuel across your EV fleet' (negative saving) and 'KM (ELECTRIC) 0' while the OwnershipCostsCard on the same vehicle shows KM DRIVEN 300. Needs the backend km fix plus a UI guard for negative/zero savings.", "selector": "[data-testid=\"green-km-card\"]", "priority": "HIGH"},
+      {"component": "OwnershipCostsCard (TCO tab)", "issue": "With purchase price \u20b910,00,000 / date 2024-01-15 / insurance \u20b920,000 entered through the vehicle form, TCO shows MONTHS OWNED 0, INSURANCE \u20b90, DEPRECIATION \u20b90 (backend date parsing bug). Feature is effectively dead through the UI path.", "selector": "[data-testid=\"ownership-tab-tco\"]", "priority": "HIGH"},
+      {"component": "Vehicle select (NewCharging/AddHub)", "issue": "React DOM nesting console error on every /add and /new/charging render: 'In HTML, <span> cannot be a child of <option>. This will cause a hydration error.'", "selector": "[data-testid=\"new-charging-vehicle\"]", "priority": "MEDIUM"},
+      {"component": "Unified timeline header", "issue": "Subtitle still reads 'Every fuel + service event' and RANGE TOTALS shows only 'Fuel \u20b90 \u00b7 Service \u20b90 / Total \u20b9300' — charging spend is inside Total but never itemised, so \u20b9300 looks unexplained.", "selector": "[data-testid=\"unified-timeline-card\"]", "priority": "MEDIUM"},
+      {"component": "Signup / Login branding", "issue": "Signup and Login pages still show 'FUELTRACK' wordmark while the authenticated shell shows 'RAYFUEL'.", "selector": "[data-testid=\"signup-form\"]", "priority": "LOW"}
+    ],
+    "integration_issues": [
+      {"flow": "Ask RayFuel citations", "issue": "Works, but the data-testids differ from the handoff note: actual ids are ask-turn-question-{uuid} / ask-turn-answer-{uuid} / ask-view-records-{uuid} / ask-rayfuel-thread (not turn-question / turn-answer / view-records), and ownership tabs are ownership-tab-operating/ownership-tab-tco (not tab-operating/tab-tco). Dynamic uuid suffixes make automation brittle — add a stable data-testid alongside.", "affected_selectors": ["[data-testid^=\"ask-turn-answer-\"]", "[data-testid^=\"ask-view-records-\"]", "[data-testid=\"ownership-tab-tco\"]"]},
+      {"flow": "Signup form", "issue": "No data-testid on the 4 signup inputs (only signup-form / signup-submit); had to index into the form.", "affected_selectors": ["[data-testid=\"signup-form\"] input"]}
+    ],
+    "design_issues": [
+      {"screen": "Add Charging (/new/charging)", "issues": ["DATE / TIME uses the raw browser datetime-local picker instead of the shadcn calendar used elsewhere", "Provider field only appears after selecting Public — acceptable but undocumented (testid new-charging-provider absent on Home)"]},
+      {"screen": "Daylight theme (all screens)", "issues": ["Active nav/tab labels invisible (white on light)", "Cards/surfaces remain dark while page background is light"]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter15_features.py",
+    "/app/backend/tests/test_iter15_ai_cap.py",
+    "/app/test_reports/pytest/iter15_full.xml",
+    "/app/test_reports/pytest/iter15_new.xml"
+  ],
+  "action_items": [
+    "HIGH: Fix _months_since() to treat naive ISO dates as UTC (or parse date-only) so TCO insurance/depreciation work with the UI's <input type=date> value; remove the silent bare except.",
+    "HIGH: Fix green-km km computation (use max-min odometer + initial_odometer fallback) and floor money_saved/co2 at 0 so the card never shows a negative saving.",
+    "HIGH: Make Daylight theme usable — replace hardcoded #hex/text-white in Dashboard.jsx and Settings.jsx (and active nav/tab styles in Layout.jsx) with var(--...) tokens.",
+    "MEDIUM: Add plan gating + usage metering to /api/ai/insights and /api/ai/annual-summary (currently free tenants get full 200 responses, unmetered).",
+    "MEDIUM: Extract a single km-driven helper shared by timeline/ownership-costs/green-km to stop the 0-vs-300 km disagreement; itemise Charging in timeline RANGE TOTALS.",
+    "MEDIUM: Fix the <span> inside <option> React nesting error in the vehicle select.",
+    "LOW: Decide the grandfathering rule for legacy tenant 'default' (6 vehicles on a 1-vehicle Free plan blocks all vehicle POSTs with 402) — this is the sole cause of the 35 legacy backend_test.py failures.",
+    "LOW: Add stable data-testids for ask turns/view-records and signup inputs; align RayFuel branding on Login/Signup."
+  ],
+  "critical_code_review_comments": [
+    "server.py is 4138 lines — split into routers (charging, reports, ai, plans, admin) per the <=700 line guideline.",
+    "_months_since() swallows all exceptions and returns 0.0, which silently zeroes an entire monetised feature (TCO). Never blanket-except around date parsing that feeds money math.",
+    "Three separate km-from-odometer implementations (timeline, ownership_costs, green_km_saved) with different fallbacks — proven to produce contradictory numbers for the same vehicle.",
+    "AI endpoints /ai/insights and /ai/annual-summary have no entitlement check and no _log_ai_usage-based limit, so paid features are free and unmetered on the Free plan.",
+    "green_km_saved money_saved can go negative and is rendered verbatim in the UI — clamp in the API, not the component.",
+    "Theme feature ships with pages that never adopted the CSS variables (Settings.jsx: 0 var() usages, 119 hardcoded hex), so 1 of the 4 shipped themes is broken."
+  ],
+  "updated_files": [
+    "/app/backend/tests/backend_test.py (admin_token fixture: role assertion now accepts account_owner — legacy 'admin' role was renamed, this was erroring out all 57 tests at setup)",
+    "/app/backend/tests/test_iter15_features.py (new)",
+    "/app/backend/tests/test_iter15_ai_cap.py (new)"
+  ],
+  "success_rate": {"backend": "83% overall (166/201); 100% (139/139) on iteration-14 security/regression suites; 22/22 new iteration-15 endpoint tests pass with 3 xfail-documented defects; all 35 failures are legacy backend_test.py cases blocked by the Free-plan 1-vehicle cap on the default tenant", "frontend": "85% — all new nav/AddHub/charging/Ask/ownership/theme flows work; 3 HIGH visual/data defects (Daylight theme, negative green-km saving, zeroed TCO)"},
+  "seed_data_creation": "All test data created in throwaway signup tenants (TEST_/qa_ prefixed, deleted via /api/account/delete at teardown). One charging session + temporary EV/ownership fields were applied to the default tenant's SR10-549CC vehicle during UI testing and have been fully reverted (powertrain back to Petrol, purchase/insurance fields cleared, all charging sessions deleted — verified GET /api/charging returns [] and 6 vehicles remain).",
+  "should_call_test_agent_after_fix": true,
+  "should_main_agent_self_test": false,
+  "test_credentials": "/app/memory/test_credentials.md — admin@fueltrack.app/admin123 works; superadmin and rakesh logins used by existing suites and still green.",
+  "context_for_next_testing_agent": "Run `pytest tests/ -q` from /app/backend (pytest.ini pins -n 2 --dist loadscope; do NOT edit it). New suites: test_iter15_features.py (20 tests + 2 xfail known defects) and test_iter15_ai_cap.py (402 cap via direct ai_usage seeding + 1 xfail for the missing AI gate). IMPORTANT: with loadscope, module-scoped fixtures are re-created per worker, so seed all data a class needs inside the fixture itself (that is why the two charging sessions live in the ev_vehicle fixture). Free plan = 1 vehicle, so always use conftest.signup_tenant() for vehicle-creating tests. The 35 backend_test.py failures are ALL 'POST /api/vehicles -> 402' on the default tenant; they are not iteration-15 regressions. After the main agent fixes the two math bugs, the 2 xfails in TestKnownIssues should flip to XPASS (strict=False) — convert them to plain asserts then. Frontend: Daylight theme contrast and the green-km negative-saving text are the fastest visual regressions to re-check.",
+  "rca_of_the_issue": "TCO bug: server.py _months_since() -> datetime.fromisoformat('2024-01-15') returns a naive datetime; `now - d` against tz-aware now_utc() raises TypeError, caught by the bare `except: return 0.0`, so years_owned=0 and both insurance_amortised and depreciation multiply to 0. Reproduced end-to-end through the UI vehicle form (which posts date-only) and proven by re-POSTing the same vehicle with '2025-01-01T00:00:00Z' (months_owned 0.0 -> 19.6). Green-km bug: green_km_saved() only computes km when len(odo)>=2 and uses last-by-date minus first-by-date, so a single charging session (or a mis-typed lower odometer) yields km=0 while money_saved = litres_would*rate - charging_cost = -cost, surfacing as '\u20b9-300 saved' in GreenKmSavedCard. Theme bug: Daylight sets correct CSS vars on :root, but Dashboard.jsx/Settings.jsx/Layout.jsx active states use hardcoded Tailwind #hex and text-white, so surfaces stay dark and active labels become white-on-white."
+}

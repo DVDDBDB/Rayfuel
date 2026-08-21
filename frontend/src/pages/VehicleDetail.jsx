@@ -10,6 +10,9 @@ import { toast } from "sonner";
 import ReceiptViewer, { ReceiptEmpty } from "@/components/ReceiptViewer";
 import DateRangePicker, { useDateRange } from "@/components/DateRangePicker";
 import VehicleDocuments from "@/components/VehicleDocuments";
+import OwnershipCostsCard from "@/components/OwnershipCostsCard";
+import AskRayFuel from "@/components/AskRayFuel";
+import { useEntitlements } from "@/context/EntitlementsContext";
 
 const INR = (n) => `₹${(n ?? 0).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
 
@@ -192,6 +195,12 @@ export default function VehicleDetail() {
       {/* RC + Insurance documents (AI-scanned) */}
       <VehicleDocuments vehicleId={id} />
 
+      {/* Ownership Costs (Operating vs full TCO) */}
+      <OwnershipCostsCard vehicleId={id} />
+
+      {/* Grounded AI chat scoped to THIS vehicle */}
+      <VehicleAskWrapper vehicleId={id} />
+
       {/* Routine analysis */}
       {routine && routine.count > 0 && (        <div className="ft-card p-6" data-testid="routine-analysis-card">
           <div className="flex items-center justify-between flex-wrap gap-3">
@@ -217,13 +226,14 @@ export default function VehicleDetail() {
         <div className="flex items-center justify-between flex-wrap gap-3">
           <div>
             <p className="ft-overline">UNIFIED TIMELINE</p>
-            <h3 className="font-display text-2xl font-bold tracking-tight mt-1">Every fuel + service event, sorted by odometer</h3>
+            <h3 className="font-display text-2xl font-bold tracking-tight mt-1">Every fuel, charging, service &amp; document event</h3>
           </div>
           {timeline?.totals && (
             <div className="text-right text-sm">
               <p className="ft-overline">RANGE TOTALS</p>
               <p className="font-mono">
                 Fuel <span className="text-white">{INR(timeline.totals.fuel)}</span>
+                {" · "} Charging <span className="text-white">{INR(timeline.totals.charging || 0)}</span>
                 {" · "} Service <span className="text-white">{INR(timeline.totals.service)}</span>
               </p>
               <p className="font-mono text-[#FF5A1F] text-lg">Total {INR(timeline.totals.total)}</p>
@@ -254,8 +264,10 @@ export default function VehicleDetail() {
                     <td className="py-3 px-3">
                       <span className={`px-2 py-0.5 text-xs font-bold uppercase tracking-wider border ${
                         e.kind === "fuel" ? "border-[#FF5A1F]/40 bg-[#FF5A1F]/10 text-[#FF5A1F]"
+                        : e.kind === "charging" ? "border-[#22D3EE]/40 bg-[#22D3EE]/10 text-[#22D3EE]"
                         : e.kind === "routine" ? "border-[#10B981]/40 bg-[#10B981]/10 text-[#10B981]"
                         : e.kind === "repair" ? "border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B]"
+                        : e.kind === "document" ? "border-[#A855F7]/40 bg-[#A855F7]/10 text-[#A855F7]"
                         : "border-[#3B82F6]/40 bg-[#3B82F6]/10 text-[#3B82F6]"
                       }`}>{e.kind}</span>
                     </td>
@@ -419,3 +431,10 @@ function Stat({ label, value, icon, testid, accent }) {
     </div>
   );
 }
+
+function VehicleAskWrapper({ vehicleId }) {
+  const { flag } = useEntitlements();
+  if (!flag("ai_ask")) return null;
+  return <AskRayFuel vehicleId={vehicleId} className="mt-6" />;
+}
+
