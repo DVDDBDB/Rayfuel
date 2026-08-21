@@ -1,0 +1,53 @@
+{
+  "summary": "Iteration 13 backend-only regression. Re-ran the full existing suite (test_multitenant.py + test_tenant_security.py + test_tenant_security2.py + test_same_tenant_regression.py = 81 passed) and serially test_mfa.py + test_mfa_queryauth.py (12 passed) => 93/93 PASS. All three iteration-12 patches are verified fixed: (1) get_user_from_token now rejects mfa_pending, so GET /api/files/{path} returns 401 for an MFA tmp_token via BOTH Authorization: Bearer and ?auth= (live-verified with MFA actually enabled on the super admin), (2) scope() is fail-closed, (3) POST /api/account/delete purges password_resets for every member email. Added a new probe suite /app/backend/tests/test_iter13_patches.py (9 tests) that directly targets these patches AND audits the legacy /api/admin/* user-management block. NEW CRITICAL FINDING: the entire legacy /api/admin/users + /api/admin/password-resets block has NO tenant scoping - a brand-new throwaway tenant owner can list all 77 users of every tenant, set the password of another tenant's owner (full account takeover, HTTP 200), suspend/activate and DELETE foreign users (HTTP 200), and read every tenant's pending password-reset requests. DB left clean (0 TEST_/qamail leftovers, 0 orphan subs/vehicles, Default Account 6 vehicles, compound index (account_id, number) present, super-admin MFA OFF).",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "GET /api/admin/users", "issue": "Unscoped: db.users.find({}) with only require_admin. Any tenant's account_owner lists ALL users of ALL tenants (verified: 77 foreign users incl. rakesh@test.com, admin@fueltrack.app). Must use scope(user, ...) (super_admin only for global view).", "priority": "CRITICAL"},
+      {"endpoint": "POST /api/admin/users/{uid}/password", "issue": "Cross-tenant account takeover: attacker tenant owner set another tenant owner's password -> HTTP 200. db.users.update_one({'id': uid}) has no account_id filter.", "priority": "CRITICAL"},
+      {"endpoint": "DELETE /api/admin/users/{uid}", "issue": "Cross-tenant destructive delete: attacker deleted the victim tenant's owner user -> HTTP 200 (orphans the whole tenant).", "priority": "CRITICAL"},
+      {"endpoint": "POST /api/admin/users/{uid}/suspend | /activate | /approve", "issue": "Cross-tenant DoS/privilege change: suspend of a foreign tenant's owner -> HTTP 200. No account_id filter on any of the three.", "priority": "CRITICAL"},
+      {"endpoint": "GET /api/admin/password-resets", "issue": "Unscoped list: any tenant admin sees every tenant's pending reset requests (emails + user_ids). Verified victim email visible to attacker. POST /api/admin/password-resets/{rid}/fulfill and /dismiss look the row up by id only, so a foreign admin can also fulfill another tenant's reset and set that user's password (same takeover class, code-reviewed, not separately exercised).", "priority": "CRITICAL"}
+    ],
+    "minor": [
+      {"endpoint": "POST /api/admin/users", "issue": "Creates a user with NO account_id (verified: response has account_id=null) -> orphan/tenant-less user; combined with role literal 'user'/'admin' which is not in the multi-tenant role set."},
+      {"endpoint": "PUT /api/vehicles/{vid}", "issue": "Carry-over (iteration 11/12, still open): full-replace semantics resets service_interval_km/months and initial_odometer to Pydantic defaults when omitted."},
+      {"endpoint": "POST /api/auth/register (legacy)", "issue": "Carry-over: still live, still creates users without account_id (status pending)."},
+      {"endpoint": "startup seed (super admin)", "issue": "Carry-over: never re-hashes password when SUPER_ADMIN_PASSWORD changes."}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "verified_fixed": [
+    "get_user_from_token() rejects mfa_pending: GET /api/files/{path} with a real MFA tmp_token returns 401 via Authorization: Bearer AND via ?auth= (tests/test_mfa_queryauth.py, MFA enabled on superadmin for the probe then disabled).",
+    "scope() fail-closed: an active non-super user with no account_id (forged valid JWT, real user row) gets EMPTY results from /vehicles, /refuels, /service-requests, /service-bills, /documents (no Default Account bleed).",
+    "POST /api/account/delete removes password_resets for all member emails: owner + invited driver both requested resets, both rows gone after tenant deletion (verified via super-admin /admin/password-resets).",
+    "All 17 iteration-12 verified_fixed items still pass (81 + 12 = 93/93 across the 6 suites), including cross-tenant PUT/DELETE on vehicles/refuels/service-bills/service-logs, service-request lifecycle, documents PATCH/DELETE, economy averages, vehicle-timeline, weekly-recap, service-reminders, /files, duplicate plate across tenants, MFA tmp_token on /api/super/stats, foreign vehicle_id 400, MRR/subscription cleanup.",
+    "Same-tenant regression suite (owner + invited driver happy paths, refuel/receipt, service request approve->complete, document PATCH, vehicle update/delete) all green."
+  ],
+  "test_report_links": [
+    "/app/backend/tests/test_iter13_patches.py",
+    "/app/test_reports/pytest/iter13_all.xml",
+    "/app/test_reports/pytest/iter13_mfa.xml",
+    "/app/test_reports/pytest/iter13_patches.xml"
+  ],
+  "action_items": [
+    "CRITICAL: tenant-scope the whole legacy /api/admin/* user-management block (server.py ~600-705): list_users, admin_approve_user, admin_suspend_user, admin_activate_user, admin_delete_user, admin_set_user_password, list_password_resets, fulfill_password_reset, dismiss_password_reset. Route every users/password_resets query through scope(user, {...}) (password_resets need a member-email or account_id filter since the collection has no account_id today) or restrict the endpoints to super_admin and let tenants use /api/members.",
+    "Give password_resets an account_id field at insert time so it can be scoped and indexed instead of matched by email.",
+    "POST /api/admin/users must stamp account_id (or be removed in favour of /members/invite).",
+    "Carry-over (non-security, still open): PUT /api/vehicles full-replace defaults, legacy POST /api/auth/register, super-admin seed password rotation."
+  ],
+  "critical_code_review_comments": [
+    "The multi-tenant hardening was applied only to the new /api routes; the pre-multi-tenant /api/admin/* block was never migrated and is now the single largest IDOR surface (list/modify/delete ANY user, set ANY user's password). Audit by grepping for db.users.find/update_one/delete_one calls that are not wrapped in scope().",
+    "require_admin is used as the gate for both tenant admins and platform operations; introduce require_super_admin for global endpoints so an account_owner can never reach cross-tenant management routes.",
+    "GET /api/admin/users projects out only password_hash - add mfa_totp_secret (and any future secret) to the projection; currently it is only safe because no user row has the field set.",
+    "Two token resolvers were reconciled for mfa_pending, but they still duplicate logic - collapse get_user_from_token into get_current_user's validator.",
+    "server.py still ~3525 lines; tenant-scoped collections still lack account_id indexes."
+  ],
+  "updated_files": ["/app/backend/tests/test_iter13_patches.py (new)"],
+  "success_rate": {"backend": "93/93 (100%) on the existing regression suites; 3/9 on the new iteration-13 probe suite (6 failures = the unscoped legacy /api/admin/* endpoints)", "frontend": "not tested (backend-only request)"},
+  "seed_data_creation": "Throwaway tenants via /api/auth/signup (@qamail.co, TEST_* accounts) plus one temporary tenant-less user inserted directly in Mongo for the scope() probe. All removed: cleanup_test_data.py + db_state_check.py show 0 TEST_ accounts, 0 qamail users, 0 qamail password_resets, 0 orphan subscriptions/vehicles/refuels, Default Account 6 vehicles, super-admin MFA disabled.",
+  "should_call_test_agent_after_fix": true,
+  "should_main_agent_self_test": false,
+  "test_credentials": "/app/memory/test_credentials.md used as-is; admin@fueltrack.app/admin123, superadmin@fueltrack.app/super123, rakesh@test.com/pass1234 all valid.",
+  "context_for_next_testing_agent": "From /app/backend: `python -m pytest tests/test_multitenant.py tests/test_tenant_security.py tests/test_tenant_security2.py tests/test_same_tenant_regression.py -q` (81 pass) then `python -m pytest tests/test_mfa.py tests/test_mfa_queryauth.py -q -n 0` (12 pass). New suite: `python -m pytest tests/test_iter13_patches.py -q -n 0` - 3 pass (the iteration-12 patches) and 6 fail on the legacy /api/admin/* scoping; re-run it after the fix, all 9 must pass. The suite creates a real Mongo user for the scope() probe and cleans it in teardown_class; if it aborts mid-run, run tests/cleanup_test_data.py and delete users matching /qamail.co/. Multipart uploads must use plain requests.post with only the Authorization header (conftest session forces JSON content-type). Free plan = 1 vehicle per tenant (402 on the 2nd). tests/backend_test.py is still the stale pre-multi-tenant suite and was not run.",
+  "rca_of_the_issue": "All three requested patches are correct and verified. The new critical class has the same root cause as iteration 11's IDORs: single-document/collection queries that are not passed through scope(). The /api/admin/* block predates multi-tenancy and was gated only by require_admin, which any tenant account_owner satisfies, so every user-management operation runs against the whole users collection. password_resets aggravates it because the collection carries no account_id, so it cannot be scoped without a schema change."
+}

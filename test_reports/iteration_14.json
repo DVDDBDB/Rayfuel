@@ -1,0 +1,59 @@
+{
+  "summary": "Iteration 14 backend-only regression verifying the iteration-13 tenant-leak fixes in the legacy /api/admin/* user-management + password-reset block. Results: tests/test_iter13_patches.py 9/9 PASS (was 3/9), regression suites test_multitenant + test_tenant_security + test_tenant_security2 + test_same_tenant_regression 81/81 PASS, test_mfa + test_mfa_queryauth (serial) 12/12 PASS => 93/93 prior regression intact. Added a new dedicated probe suite tests/test_iter14_admin_scope.py (15 tests, 15/15 PASS) that exercises every requested item both cross-tenant (must 404) and same-tenant (must work), plus DB-level assertions on account_id stamping. One NEW minor (non-security) finding: POST /api/admin/users called by the platform super_admin still creates a tenant-less user (account_id: null). DB left clean (0 qamail users/resets/invitations, 0 TEST_ accounts, 0 users missing account_id, 0 password_resets missing account_id, 0 orphan vehicles/refuels/subscriptions, Default Account 6 vehicles, compound index (account_id, number) present).",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/admin/users (as super_admin)", "issue": "Guard is `if not aid and not is_super_admin(admin)` so a super_admin (who has no account_id) creates a user with account_id: null. Live-verified response {\"account_id\": null}. Not a leak (scope() is fail-closed, the user sees nothing) but it creates dead/orphan accounts. Either require an explicit account_id in the payload for super admins or reject the call."},
+      {"endpoint": "_reset_scope() docstring", "issue": "Docstring promises a 'fallback lookup by member emails for legacy rows' that is not implemented. Harmless today (all 18 existing password_resets rows carry account_id), but if any legacy row without account_id ever appears it becomes invisible to its own tenant admin (only super_admin could see it). Fix the docstring or add the fallback/backfill."},
+      {"endpoint": "PUT /api/vehicles/{vid}", "issue": "Carry-over (iterations 11-13, still open): full-replace semantics resets service_interval_km/months and initial_odometer to Pydantic defaults when omitted."},
+      {"endpoint": "startup seed (super admin)", "issue": "Carry-over: password is never re-hashed when SUPER_ADMIN_PASSWORD changes."},
+      {"endpoint": "collection indexes", "issue": "Carry-over: users / password_resets / refuels / documents still have no account_id index; every scoped query is a collection scan."}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "verified_fixed": [
+    "GET /api/admin/users: tenant owner now sees ONLY its own account_id rows (all returned docs asserted to match caller's account_id; own email present). password_hash, mfa_totp_secret and _id all projected out. super_admin still gets the global list (attacker + victim + admin@fueltrack.app all visible).",
+    "POST /api/admin/users: stamps caller's account_id and normalises legacy roles - 'user'->'driver', 'admin'->'account_admin', 'viewer' unchanged; verified via response, via re-GET of /admin/users (persistence) and by logging in as the created user. Duplicate email -> 400.",
+    "POST /api/admin/users/{uid}/approve|suspend|activate and DELETE /api/admin/users/{uid}: all return 404 for a foreign-tenant UID; victim row still status=active and victim login still works after the attack sequence.",
+    "Same-tenant lifecycle still works end-to-end: suspend -> 200 + login 403, activate -> 200 + status active, delete -> 200 then 404 on repeat. Self-protection intact (suspend/delete self -> 400).",
+    "POST /api/admin/users/{uid}/approve: foreign tenant -> 404; legacy Default-Account admin approves a /auth/register pending user -> 200 (status becomes active), second approve -> 404.",
+    "POST /api/admin/users/{uid}/password: cross-tenant -> 404 and victim's original password still authenticates; same-tenant -> 200 and the new password authenticates. Short password -> 400.",
+    "GET /api/admin/password-resets: only same-tenant rows (victim email absent from attacker's list, every row's account_id == caller's); super_admin sees all. _id excluded.",
+    "POST /api/auth/forgot-password stamps account_id on the new reset row (asserted directly in Mongo against the user's account_id).",
+    "POST /api/admin/password-resets/{rid}/fulfill and /dismiss: 404 for a foreign tenant's row, victim password unchanged and row still 'pending'; same-tenant fulfill -> 200, row status 'fulfilled', new password logs in, repeat fulfill -> 404; same-tenant dismiss -> 200, status 'dismissed', repeat -> 404.",
+    "POST /api/auth/register (legacy) stamps account_id='default' at insert time (verified in Mongo) with status 'pending'.",
+    "All iteration 11-13 verified fixes still green: 81/81 across the four multi-tenant/security/same-tenant suites and 12/12 MFA (incl. mfa_pending tmp_token rejected on /api/files via Bearer and ?auth=), scope() fail-closed, /api/account/delete purging member password_resets."
+  ],
+  "test_report_links": [
+    "/app/backend/tests/test_iter14_admin_scope.py",
+    "/app/backend/tests/test_iter13_patches.py",
+    "/app/test_reports/pytest/iter14_patches.xml",
+    "/app/test_reports/pytest/iter14_all.xml",
+    "/app/test_reports/pytest/iter14_mfa.xml",
+    "/app/test_reports/pytest/iter14_probe.xml"
+  ],
+  "action_items": [
+    "MINOR: make POST /api/admin/users reject (or require an explicit target account_id for) super_admin callers so it can no longer create account_id: null users.",
+    "MINOR: implement or remove the 'legacy rows by member email' fallback promised in _reset_scope()'s docstring.",
+    "Carry-over (non-security): PUT /api/vehicles full-replace defaults, super-admin seed password rotation, missing account_id indexes, server.py size (~3582 lines).",
+    "Optional hardening: introduce require_super_admin for genuinely global endpoints instead of relying on require_admin + scope helpers."
+  ],
+  "critical_code_review_comments": [
+    "_user_scope/_reset_scope are correct and fail-closed ('__no_tenant__' sentinel when account_id is falsy) and are applied to every users/password_resets read and write in the legacy block; fulfill_password_reset also scopes the users.update_one, so the takeover path is fully closed.",
+    "The two helpers duplicate the semantics of the existing scope() helper - consider one parameterised scope(collection_kind, user) to prevent a future route from being written unscoped again.",
+    "AdminCreateUserIn still accepts the legacy literals 'user'/'admin'; normalisation happens in the route. Move it into a Pydantic validator so any other consumer of the model gets it too.",
+    "server.py is still ~3582 lines - split routers (auth, admin, vehicles, refuels, service, billing) into modules."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter14_admin_scope.py (new, 15 tests)",
+    "/app/backend/tests/test_iter14_edge.py (new, 1 probe - currently FAILS on the super-admin orphan-user minor issue)",
+    "/app/backend/tests/db_state_check.py (extended hygiene checks)"
+  ],
+  "success_rate": {"backend": "117/118 (99%) - 9/9 iter13 probes, 81/81 regression, 12/12 MFA, 15/15 new iter14 probes; 1 intentional edge probe fails on the super-admin orphan-user minor issue", "frontend": "not tested (backend-only request)"},
+  "seed_data_creation": "Throwaway tenants via /api/auth/signup (@qamail.co / TEST_* accounts), members via /members/invite + /invitations/accept, one legacy /auth/register pending user, several /admin/users-created users. All deleted in teardown; db_state_check.py + cleanup_test_data.py confirm 0 leftovers.",
+  "should_call_test_agent_after_fix": false,
+  "should_main_agent_self_test": true,
+  "test_credentials": "/app/memory/test_credentials.md used as-is; admin@fueltrack.app/admin123, superadmin@fueltrack.app/super123, rakesh@test.com/pass1234 all valid.",
+  "context_for_next_testing_agent": "Full backend regression command set (from /app/backend): `python -m pytest tests/test_multitenant.py tests/test_tenant_security.py tests/test_tenant_security2.py tests/test_same_tenant_regression.py tests/test_iter13_patches.py tests/test_iter14_admin_scope.py -q` then serially `python -m pytest tests/test_mfa.py tests/test_mfa_queryauth.py -q -n 0`. tests/test_iter14_edge.py is an intentionally-failing probe for the super-admin orphan-user bug - it should turn green once POST /api/admin/users is fixed. Use tests/db_state_check.py for DB hygiene and tests/cleanup_test_data.py after aborted runs (also delete users/password_resets matching /qamail.co/). Free plan = 1 vehicle per tenant (402 on the 2nd). Multipart uploads must use plain requests.post with only the Authorization header. tests/backend_test.py is still the stale pre-multi-tenant suite and was not run.",
+  "rca_of_the_issue": "No new security issue. The iteration-13 leaks are closed by routing every users/password_resets query in the legacy /api/admin/* block through _user_scope/_reset_scope, which inject account_id (or a '__no_tenant__' sentinel) for non-super callers, and by stamping account_id at insert time in /auth/register, /auth/forgot-password and POST /admin/users. The only residual gap is the super_admin branch of POST /admin/users, where the missing account_id is silently accepted instead of being required."
+}

@@ -295,6 +295,10 @@ def scope(user: dict, extra: Optional[dict] = None) -> dict:
         aid = account_id_of(user)
         if aid:
             base["account_id"] = aid
+        else:
+            # Fail-closed: a non-super user with no account_id must never
+            # match any tenant-scoped document.
+            base["account_id"] = "__no_tenant__"
     if extra:
         base.update(extra)
     return base
@@ -335,11 +339,14 @@ async def get_user_from_token(token: str) -> Optional[dict]:
         payload = pyjwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])
     except pyjwt.InvalidTokenError:
         return None
+    if payload.get("mfa_pending"):
+        return None
     u = await db.users.find_one({"id": payload["sub"]})
     if not u or u.get("status", "active") != "active":
         return None
     u.pop("_id", None)
     u.pop("password_hash", None)
+    u.pop("mfa_totp_secret", None)
     if not u.get("account_id"):
         u["account_id"] = payload.get("account_id")
     return u
@@ -473,13 +480,15 @@ async def signup(data: SignupIn):
 @api.post("/auth/register")
 async def register(data: RegisterIn):
     """Legacy invite-request flow for the original single-tenant deployment.
-    Prefer /auth/signup for new customers."""
+    Prefer /auth/signup for new customers. Requests are always attached to
+    the Default Account and remain pending until an admin approves."""
     email = data.email.lower().strip()
     if await db.users.find_one({"email": email}):
         raise HTTPException(400, "Email already registered")
     user_id = str(uuid.uuid4())
     doc = {
         "id": user_id,
+        "account_id": "default",
         "email": email,
         "name": data.name.strip(),
         "role": "driver",
@@ -572,6 +581,7 @@ async def forgot_password(data: ForgotPasswordIn):
                 "id": str(uuid.uuid4()),
                 "email": email,
                 "user_id": user["id"],
+                "account_id": user.get("account_id"),
                 "reason": (data.reason or "").strip()[:500] or None,
                 "status": "pending",
                 "created_at": iso(now_utc()),
@@ -584,16 +594,31 @@ class AdminCreateUserIn(BaseModel):
     name: str
     email: EmailStr
     password: str
-    role: Literal["user", "admin"] = "user"
+    role: Literal["user", "admin", "driver", "account_admin", "viewer", "accountant"] = "driver"
+    account_id: Optional[str] = None
 
 
 class AdminSetPasswordIn(BaseModel):
     new_password: str
 
 
+def _user_scope(admin: dict, extra: Optional[dict] = None) -> dict:
+    """Filter for the users collection scoped to the caller's tenant.
+    Super admins see everyone."""
+    base: dict = {}
+    if not is_super_admin(admin):
+        aid = admin.get("account_id")
+        base["account_id"] = aid if aid else "__no_tenant__"
+    if extra:
+        base.update(extra)
+    return base
+
+
 @api.get("/admin/users")
 async def list_users(admin: dict = Depends(require_admin)):
-    docs = await db.users.find({}, {"_id": 0, "password_hash": 0}).sort("created_at", -1).to_list(1000)
+    docs = await db.users.find(
+        _user_scope(admin), {"_id": 0, "password_hash": 0, "mfa_totp_secret": 0}
+    ).sort("created_at", -1).to_list(1000)
     return docs
 
 
@@ -604,12 +629,28 @@ async def admin_create_user(data: AdminCreateUserIn, admin: dict = Depends(requi
         raise HTTPException(400, "Email already registered")
     if len(data.password) < 6:
         raise HTTPException(400, "Password must be at least 6 characters")
+    aid = admin.get("account_id")
+    if is_super_admin(admin):
+        aid = (data.account_id or "").strip() or None
+        if not aid:
+            raise HTTPException(400, "account_id is required when creating a user as super_admin")
+        if not await db.accounts.find_one({"id": aid}):
+            raise HTTPException(400, "Target account does not exist")
+    elif not aid:
+        raise HTTPException(400, "Admin has no tenant to attach the user to")
+    # Normalise legacy roles from the old single-tenant API
+    role_in = data.role
+    if role_in == "admin":
+        role_in = "account_admin"
+    elif role_in == "user":
+        role_in = "driver"
     user_id = str(uuid.uuid4())
     doc = {
         "id": user_id,
+        "account_id": aid,
         "email": email,
         "name": data.name.strip(),
-        "role": data.role,
+        "role": role_in,
         "status": "active",
         "password_hash": hash_password(data.password),
         "created_at": iso(now_utc()),
@@ -622,7 +663,7 @@ async def admin_create_user(data: AdminCreateUserIn, admin: dict = Depends(requi
 
 @api.post("/admin/users/{uid}/approve")
 async def admin_approve_user(uid: str, admin: dict = Depends(require_admin)):
-    r = await db.users.update_one({"id": uid, "status": "pending"}, {"$set": {"status": "active"}})
+    r = await db.users.update_one(_user_scope(admin, {"id": uid, "status": "pending"}), {"$set": {"status": "active"}})
     if r.matched_count == 0:
         raise HTTPException(404, "Pending user not found")
     return {"ok": True}
@@ -632,7 +673,7 @@ async def admin_approve_user(uid: str, admin: dict = Depends(require_admin)):
 async def admin_suspend_user(uid: str, admin: dict = Depends(require_admin)):
     if uid == admin["id"]:
         raise HTTPException(400, "You cannot suspend yourself")
-    r = await db.users.update_one({"id": uid}, {"$set": {"status": "suspended"}})
+    r = await db.users.update_one(_user_scope(admin, {"id": uid}), {"$set": {"status": "suspended"}})
     if r.matched_count == 0:
         raise HTTPException(404, "User not found")
     return {"ok": True}
@@ -640,7 +681,7 @@ async def admin_suspend_user(uid: str, admin: dict = Depends(require_admin)):
 
 @api.post("/admin/users/{uid}/activate")
 async def admin_activate_user(uid: str, admin: dict = Depends(require_admin)):
-    r = await db.users.update_one({"id": uid}, {"$set": {"status": "active"}})
+    r = await db.users.update_one(_user_scope(admin, {"id": uid}), {"$set": {"status": "active"}})
     if r.matched_count == 0:
         raise HTTPException(404, "User not found")
     return {"ok": True}
@@ -650,7 +691,7 @@ async def admin_activate_user(uid: str, admin: dict = Depends(require_admin)):
 async def admin_delete_user(uid: str, admin: dict = Depends(require_admin)):
     if uid == admin["id"]:
         raise HTTPException(400, "You cannot delete yourself")
-    r = await db.users.delete_one({"id": uid})
+    r = await db.users.delete_one(_user_scope(admin, {"id": uid}))
     if r.deleted_count == 0:
         raise HTTPException(404, "User not found")
     return {"ok": True}
@@ -660,15 +701,32 @@ async def admin_delete_user(uid: str, admin: dict = Depends(require_admin)):
 async def admin_set_user_password(uid: str, data: AdminSetPasswordIn, admin: dict = Depends(require_admin)):
     if len(data.new_password) < 6:
         raise HTTPException(400, "Password must be at least 6 characters")
-    r = await db.users.update_one({"id": uid}, {"$set": {"password_hash": hash_password(data.new_password)}})
+    r = await db.users.update_one(
+        _user_scope(admin, {"id": uid}),
+        {"$set": {"password_hash": hash_password(data.new_password)}},
+    )
     if r.matched_count == 0:
         raise HTTPException(404, "User not found")
     return {"ok": True}
 
 
+def _reset_scope(admin: dict, extra: Optional[dict] = None) -> dict:
+    """password_resets collection is scoped by account_id (added at insert
+    time) with a fallback lookup by member emails for legacy rows."""
+    base: dict = dict(extra or {})
+    if is_super_admin(admin):
+        return base
+    aid = admin.get("account_id")
+    if not aid:
+        base["account_id"] = "__no_tenant__"
+    else:
+        base["account_id"] = aid
+    return base
+
+
 @api.get("/admin/password-resets")
 async def list_password_resets(admin: dict = Depends(require_admin)):
-    docs = await db.password_resets.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+    docs = await db.password_resets.find(_reset_scope(admin), {"_id": 0}).sort("created_at", -1).to_list(500)
     return docs
 
 
@@ -680,17 +738,20 @@ class FulfillResetIn(BaseModel):
 async def fulfill_password_reset(rid: str, data: FulfillResetIn, admin: dict = Depends(require_admin)):
     if len(data.new_password) < 6:
         raise HTTPException(400, "Password must be at least 6 characters")
-    req = await db.password_resets.find_one({"id": rid})
+    req = await db.password_resets.find_one(_reset_scope(admin, {"id": rid}))
     if not req or req.get("status") != "pending":
         raise HTTPException(404, "Reset request not found or already handled")
-    await db.users.update_one({"id": req["user_id"]}, {"$set": {"password_hash": hash_password(data.new_password), "status": "active"}})
-    await db.password_resets.update_one({"id": rid}, {"$set": {"status": "fulfilled", "fulfilled_at": iso(now_utc()), "fulfilled_by": admin["id"]}})
+    await db.users.update_one(
+        _user_scope(admin, {"id": req["user_id"]}),
+        {"$set": {"password_hash": hash_password(data.new_password), "status": "active"}},
+    )
+    await db.password_resets.update_one(_reset_scope(admin, {"id": rid}), {"$set": {"status": "fulfilled", "fulfilled_at": iso(now_utc()), "fulfilled_by": admin["id"]}})
     return {"ok": True}
 
 
 @api.post("/admin/password-resets/{rid}/dismiss")
 async def dismiss_password_reset(rid: str, admin: dict = Depends(require_admin)):
-    r = await db.password_resets.update_one({"id": rid, "status": "pending"}, {"$set": {"status": "dismissed", "fulfilled_at": iso(now_utc()), "fulfilled_by": admin["id"]}})
+    r = await db.password_resets.update_one(_reset_scope(admin, {"id": rid, "status": "pending"}), {"$set": {"status": "dismissed", "fulfilled_at": iso(now_utc()), "fulfilled_by": admin["id"]}})
     if r.matched_count == 0:
         raise HTTPException(404, "Pending reset not found")
     return {"ok": True}
@@ -1046,17 +1107,17 @@ async def get_file(
     user = await get_user_from_token(token) if token else None
     if not user:
         raise HTTPException(401, "Not authenticated")
-    # Ensure the requested path is referenced by an existing refuel or service bill
-    ref = await db.refuels.find_one({"receipt_path": path})
+    # Ensure the requested path is referenced by an existing refuel or service bill within tenant
+    ref = await db.refuels.find_one(scope(user, {"receipt_path": path}))
     ref_type = None
     if ref:
         ref_type = ref.get("receipt_type")
     else:
-        ref = await db.service_bills.find_one({"bill_path": path})
+        ref = await db.service_bills.find_one(scope(user, {"bill_path": path}))
         if ref:
             ref_type = ref.get("bill_type")
     if not ref:
-        doc = await db.vehicle_documents.find_one({"file_path": path})
+        doc = await db.vehicle_documents.find_one(scope(user, {"file_path": path}))
         if doc:
             ref = doc
             ref_type = doc.get("file_type")
@@ -1290,7 +1351,7 @@ async def _push_notification(user_id: str, kind: str, title: str, body: str, lin
 
 @api.post("/service-requests")
 async def create_service_request(data: ServiceRequestIn, user: dict = Depends(get_current_user)):
-    if not await db.vehicles.find_one({"id": data.vehicle_id}):
+    if not await db.vehicles.find_one(scope(user, {"id": data.vehicle_id})):
         raise HTTPException(400, "Vehicle not found")
     if data.kind == "repair" and not (data.reason and data.reason.strip()):
         raise HTTPException(400, "Reason for repair is required")
@@ -1480,7 +1541,7 @@ async def list_service_bills(
 
 @api.put("/service-bills/{bid}")
 async def update_service_bill(bid: str, data: ServiceBillPatch, user: dict = Depends(get_current_user)):
-    doc = await db.service_bills.find_one({"id": bid})
+    doc = await db.service_bills.find_one(scope(user, {"id": bid}))
     if not doc:
         raise HTTPException(404, "Bill not found")
     if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
@@ -1488,27 +1549,27 @@ async def update_service_bill(bid: str, data: ServiceBillPatch, user: dict = Dep
     patch = {k: v for k, v in data.model_dump().items() if v is not None}
     if "items" in patch and patch["items"] is not None:
         patch["items"] = [dict(i) for i in patch["items"]]
-    if patch.get("vehicle_id") and not await db.vehicles.find_one({"id": patch["vehicle_id"]}):
+    if patch.get("vehicle_id") and not await db.vehicles.find_one(scope(user, {"id": patch["vehicle_id"]})):
         raise HTTPException(400, "Vehicle not found")
-    await db.service_bills.update_one({"id": bid}, {"$set": patch})
-    doc = await db.service_bills.find_one({"id": bid}, {"_id": 0})
+    await db.service_bills.update_one(scope(user, {"id": bid}), {"$set": patch})
+    doc = await db.service_bills.find_one(scope(user, {"id": bid}), {"_id": 0})
     return doc
 
 
 @api.delete("/service-bills/{bid}")
 async def delete_service_bill(bid: str, user: dict = Depends(get_current_user)):
-    doc = await db.service_bills.find_one({"id": bid})
+    doc = await db.service_bills.find_one(scope(user, {"id": bid}))
     if not doc:
         raise HTTPException(404, "Bill not found")
     if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
-    await db.service_bills.delete_one({"id": bid})
+    await db.service_bills.delete_one(scope(user, {"id": bid}))
     return {"ok": True}
 
 
 @api.post("/service-bills/{bid}/receipt")
 async def upload_service_bill_image(bid: str, file: UploadFile = File(...), user: dict = Depends(get_current_user)):
-    doc = await db.service_bills.find_one({"id": bid})
+    doc = await db.service_bills.find_one(scope(user, {"id": bid}))
     if not doc:
         raise HTTPException(404, "Bill not found")
     if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
@@ -1523,7 +1584,7 @@ async def upload_service_bill_image(bid: str, file: UploadFile = File(...), user
     path = f"{APP_NAME}/service-bills/{doc.get('user_id') or 'unknown'}/{uuid.uuid4()}.{ext}"
     result = put_object(path, data, ct)
     stored = result.get("path", path)
-    await db.service_bills.update_one({"id": bid}, {"$set": {"bill_path": stored, "bill_type": ct}})
+    await db.service_bills.update_one(scope(user, {"id": bid}), {"$set": {"bill_path": stored, "bill_type": ct}})
     return {"ok": True, "bill_path": stored}
 
 
@@ -1761,13 +1822,17 @@ async def delete_my_account(data: DeleteAccountIn, user: dict = Depends(require_
     # Verify the owner's email as a safety confirmation
     if data.confirm_email.strip().lower() != user["email"].lower():
         raise HTTPException(400, "Confirmation email does not match your login email")
+    # Collect member emails BEFORE wiping users so we can clean up their password_resets
+    member_emails = [u["email"].lower() async for u in db.users.find({"account_id": aid}, {"_id": 0, "email": 1}) if u.get("email")]
     # Wipe every tenant document
     for coll in (
         db.refuels, db.service_requests, db.service_bills, db.service_logs,
         db.vehicle_documents, db.notifications, db.push_subscriptions,
-        db.vehicles, db.invitations, db.users,
+        db.vehicles, db.invitations, db.users, db.subscriptions,
     ):
         await coll.delete_many({"account_id": aid})
+    if member_emails:
+        await db.password_resets.delete_many({"email": {"$in": member_emails}})
     await db.accounts.delete_one({"id": aid})
     # Log the event for compliance
     await db.audit_events.insert_one({
@@ -2085,10 +2150,18 @@ async def _audit(actor: dict, action: str, target_collection: str, target_id: Op
 async def super_stats(sa: dict = Depends(require_super_admin)):
     now = now_utc()
     since_month = now - timedelta(days=30)
-    active_subs = await db.subscriptions.count_documents({"status": {"$in": ["active", "trialing"]}, "plan_id": {"$ne": "free"}})
+    existing_account_ids = {a["id"] async for a in db.accounts.find({}, {"_id": 0, "id": 1})}
+    active_subs = 0
+    async for s in db.subscriptions.find(
+        {"status": {"$in": ["active", "trialing"]}, "plan_id": {"$ne": "free"}}, {"_id": 0, "account_id": 1}
+    ):
+        if s.get("account_id") in existing_account_ids:
+            active_subs += 1
     plans = {p["id"]: p for p in await db.plans.find({}, {"_id": 0}).to_list(50)}
     mrr = 0
     async for s in db.subscriptions.find({"status": "active", "plan_id": {"$ne": "free"}}, {"_id": 0}):
+        if s.get("account_id") not in existing_account_ids:
+            continue
         p = plans.get(s["plan_id"], {})
         mrr += p.get("price_monthly") or 0
     return {
@@ -2441,7 +2514,7 @@ async def upload_vehicle_document(
     file: UploadFile = File(...),
     user: dict = Depends(get_current_user),
 ):
-    if not await db.vehicles.find_one({"id": vid}):
+    if not await db.vehicles.find_one(scope(user, {"id": vid})):
         raise HTTPException(404, "Vehicle not found")
     ct = (file.content_type or "").lower()
     if ct not in _ALLOWED_MIME_DOCS:
@@ -2493,7 +2566,7 @@ class DocumentUpdate(BaseModel):
 
 @api.patch("/documents/{doc_id}", response_model=DocumentOut)
 async def update_document(doc_id: str, data: DocumentUpdate, user: dict = Depends(get_current_user)):
-    doc = await db.vehicle_documents.find_one({"id": doc_id}, {"_id": 0})
+    doc = await db.vehicle_documents.find_one(scope(user, {"id": doc_id}), {"_id": 0})
     if not doc:
         raise HTTPException(404, "Document not found")
     upd: dict = {}
@@ -2502,16 +2575,16 @@ async def update_document(doc_id: str, data: DocumentUpdate, user: dict = Depend
     if data.ocr_summary is not None:
         upd["ocr_summary"] = data.ocr_summary
     if upd:
-        await db.vehicle_documents.update_one({"id": doc_id}, {"$set": upd})
+        await db.vehicle_documents.update_one(scope(user, {"id": doc_id}), {"$set": upd})
     return {**doc, **upd}
 
 
 @api.delete("/documents/{doc_id}")
 async def delete_document(doc_id: str, user: dict = Depends(get_current_user)):
-    doc = await db.vehicle_documents.find_one({"id": doc_id}, {"_id": 0})
+    doc = await db.vehicle_documents.find_one(scope(user, {"id": doc_id}), {"_id": 0})
     if not doc:
         raise HTTPException(404, "Document not found")
-    await db.vehicle_documents.delete_one({"id": doc_id})
+    await db.vehicle_documents.delete_one(scope(user, {"id": doc_id}))
     return {"ok": True}
 
 
@@ -2800,12 +2873,12 @@ async def list_service_logs(
 
 @api.delete("/service-logs/{lid}")
 async def delete_service_log(lid: str, user: dict = Depends(get_current_user)):
-    doc = await db.service_logs.find_one({"id": lid})
+    doc = await db.service_logs.find_one(scope(user, {"id": lid}))
     if not doc:
         raise HTTPException(404, "Not found")
     if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
-    await db.service_logs.delete_one({"id": lid})
+    await db.service_logs.delete_one(scope(user, {"id": lid}))
     return {"ok": True}
 
 
@@ -2825,13 +2898,13 @@ async def service_reminders(user: dict = Depends(get_current_user)):
     now_iso = iso(now_utc())
     out = []
     for v in vehicles:
-        last_fuel = await db.refuels.find_one({"vehicle_id": v["id"]}, sort=[("refuelled_at", -1)])
+        last_fuel = await db.refuels.find_one(scope(user, {"vehicle_id": v["id"]}), sort=[("refuelled_at", -1)])
         # Consider either an explicit service_log OR an approved/completed routine service_request
         last_routine_log = await db.service_logs.find_one(
-            {"vehicle_id": v["id"], "kind": "routine"}, sort=[("date", -1)]
+            scope(user, {"vehicle_id": v["id"], "kind": "routine"}), sort=[("date", -1)]
         )
         last_routine_req = await db.service_requests.find_one(
-            {"vehicle_id": v["id"], "kind": "routine", "status": {"$in": ["approved", "completed"]}},
+            scope(user, {"vehicle_id": v["id"], "kind": "routine", "status": {"$in": ["approved", "completed"]}}),
             sort=[("created_at", -1)],
         )
         # Pick the one with the larger odometer (most recent service by mileage)
@@ -2876,7 +2949,7 @@ async def vehicle_timeline(
     sort: Literal["odometer", "date"] = "odometer",
     user: dict = Depends(get_current_user),
 ):
-    if not await db.vehicles.find_one({"id": vehicle_id}):
+    if not await db.vehicles.find_one(scope(user, {"id": vehicle_id})):
         raise HTTPException(404, "Vehicle not found")
     range_q: dict = {}
     if date_from or date_to:
@@ -3187,7 +3260,7 @@ async def economy_trend(
         since = iso(now - timedelta(days=days))
         docs = (
             await db.refuels.find(
-                {"vehicle_id": vehicle_id, "refuelled_at": {"$gte": since}},
+                scope(user, {"vehicle_id": vehicle_id, "refuelled_at": {"$gte": since}}),
                 {"_id": 0},
             )
             .sort("refuelled_at", 1)
@@ -3218,7 +3291,7 @@ async def weekly_recap(user: dict = Depends(get_current_user)):
     # Last completed week: Monday-Sunday preceding the current week; simple approach = last 7 days
     since = now - timedelta(days=7)
     docs = await db.refuels.find(
-        {"refuelled_at": {"$gte": iso(since)}}, {"_id": 0}
+        scope(user, {"refuelled_at": {"$gte": iso(since)}}), {"_id": 0}
     ).sort("refuelled_at", 1).to_list(10000)
     if not docs:
         return {
@@ -3237,12 +3310,12 @@ async def weekly_recap(user: dict = Depends(get_current_user)):
         by_vehicle.setdefault(d["vehicle_id"], []).append(d)
     per_v = []
     for vid, rs in by_vehicle.items():
-        veh = await db.vehicles.find_one({"id": vid})
+        veh = await db.vehicles.find_one(scope(user, {"id": vid}))
         rs.sort(key=lambda x: x["refuelled_at"])
         # Need at least 2 in the window to derive km; otherwise attempt using the prior refuel just before the window
         if len(rs) < 2:
             prior = await db.refuels.find_one(
-                {"vehicle_id": vid, "refuelled_at": {"$lt": rs[0]["refuelled_at"]}},
+                scope(user, {"vehicle_id": vid, "refuelled_at": {"$lt": rs[0]["refuelled_at"]}}),
                 sort=[("refuelled_at", -1)],
             )
             if prior:

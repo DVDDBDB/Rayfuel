@@ -43,6 +43,20 @@ See `/app/memory/test_credentials.md`.
 - P2: Fuel price alerts (spike notifications)
 - P3: (done) PWA + offline receipt capture with sync
 
+
+## Iteration 19 (26 Feb 2026) — Full tenant-isolation lockdown
+- ✅ Hardened every by-ID endpoint against cross-tenant IDOR:
+  refuels/service-bills/service-logs/service-requests/documents/vehicles PUT/DELETE + related list/report queries now route through `scope(user, {...})`
+- ✅ MFA challenge (`mfa_pending`) tokens rejected by BOTH `get_current_user` and `get_user_from_token` (the query-param /files auth path)
+- ✅ Compound unique index `(account_id, number)` on `vehicles`; global `number_1` dropped — duplicate plates across tenants no longer 500
+- ✅ Economy report averages, weekly-recap, service-reminders, vehicle-timeline now tenant-scoped
+- ✅ `/api/account/delete` also removes tenant `subscriptions` + all member `password_resets`; `/api/super/stats` MRR excludes orphan subs
+- ✅ Legacy `/api/admin/*` user-management + password-reset block fully tenant-scoped via new `_user_scope` / `_reset_scope` helpers (no more cross-tenant password takeover, list/suspend/delete/approve)
+- ✅ `scope()` is now fail-closed (`__no_tenant__` sentinel) — a non-super user with no `account_id` sees nothing
+- ✅ `/api/auth/register` (legacy) and `/api/auth/forgot-password` stamp `account_id` at insert time
+- ✅ `POST /admin/users` as super_admin now requires an explicit target `account_id` (no more orphan users)
+- ✅ Backend test coverage: 118/118 (`test_multitenant`, `test_tenant_security`, `test_tenant_security2`, `test_same_tenant_regression`, `test_iter13_patches`, `test_iter14_admin_scope`, `test_iter14_edge`, `test_mfa`, `test_mfa_queryauth`)
+
 ## Iteration 18 (20 Aug 2026) — Multi-tenant SaaS foundation (Phase 0 + 1)
 ### Tenant model
 - ✅ New `accounts` collection. Every existing document (users, vehicles, refuels, service_*, vehicle_documents, notifications, push_subscriptions) got an `account_id` field via automatic startup migration.

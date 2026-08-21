@@ -1,0 +1,70 @@
+{
+  "summary": "Iteration 12 backend-only regression of the tenant-isolation fixes applied after iteration 11. Re-ran the existing suites (test_multitenant.py 51 shared with test_tenant_security.py, test_mfa.py 11) and added 3 new suites: test_tenant_security2.py (24 new cross-tenant IDOR/leak probes for service-requests lifecycle, documents PATCH/DELETE, /files/{path}, service-bill receipt upload, weekly-recap, service-reminders, duplicate plate across tenants, account/delete subscription cleanup + MRR), test_same_tenant_regression.py (6 tests: owner+invited driver happy paths to prove scoping did not break legit flows), test_mfa_queryauth.py (1 targeted probe of the query-param auth path). Result: 98/99 passed. ALL 17 items listed in the review request are FIXED and verified. One NEW residual security defect found: get_user_from_token() (used by GET /api/files/{path} for both Bearer and ?auth= tokens) still does not reject mfa_pending JWTs, so an MFA-challenge tmp_token (email+password only, no TOTP) can read ANY tenant's stored file because the super admin bypasses scope(). Verified live with HTTP 200. DB state after run: compound unique index (account_id, number) present and legacy number_1 dropped, 0 leftover TEST_ accounts/@qamail.co users, 0 orphan subscriptions, Default Account still has 6 vehicles, super-admin MFA left disabled.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "GET /api/files/{path} (get_user_from_token, server.py ~line 332)", "issue": "MFA bypass + cross-tenant file read. get_current_user now rejects mfa_pending, but /files uses get_user_from_token() which never inspects the mfa_pending claim and, being resolved as super_admin, bypasses scope() entirely. Reproduced: enabled MFA on superadmin@fueltrack.app, logged in with email+password only, and used the returned tmp_token as `Authorization: Bearer` (and as ?auth=) on /api/files/<another tenant's receipt path> -> HTTP 200 with the file bytes. Fix: mirror the get_current_user check (return None when payload.get('mfa_pending')) and also strip mfa_totp_secret in get_user_from_token. Test: tests/test_mfa_queryauth.py", "priority": "CRITICAL"}
+    ],
+    "minor": [
+      {"endpoint": "POST /api/account/delete", "issue": "password_resets are deleted only for the owner's email (db.password_resets.delete_many({'email': owner_email})); rows belonging to other members of the deleted tenant survive. Suggest deleting by the tenant's member emails."},
+      {"endpoint": "scope() helper (server.py 291)", "issue": "If a non-super user somehow has a falsy account_id, scope() returns {} = all tenants (fail-open). Raise/return an impossible filter instead."},
+      {"endpoint": "PUT /api/vehicles/{vid}", "issue": "Still full-replace semantics with Pydantic defaults (iteration-11 finding, unfixed): omitting service_interval_km/months or initial_odometer silently resets them to defaults."},
+      {"endpoint": "POST /api/auth/register (legacy)", "issue": "Still live and still creates users without account_id (iteration-11 finding, unfixed)."},
+      {"endpoint": "startup seed (super admin)", "issue": "Still never re-hashes the password when SUPER_ADMIN_PASSWORD changes (iteration-11 finding, unfixed)."}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "verified_fixed": [
+    "PUT/DELETE /api/vehicles/{vid} cross-tenant -> 404, victim vehicle + refuels intact; cascade deletes are account_id-scoped.",
+    "PUT/DELETE /api/refuels/{rid} cross-tenant -> 404.",
+    "PUT/DELETE /api/service-bills/{bid} and POST /api/service-bills/{bid}/receipt cross-tenant -> 404 (same-tenant upload still 200).",
+    "DELETE /api/service-logs/{lid} cross-tenant -> 404.",
+    "approve/reject/complete/delete on /api/service-requests/{rid} cross-tenant -> 404; same-tenant approve->complete still works.",
+    "PATCH/DELETE /api/documents/{doc_id} cross-tenant -> 404; victim document survives; same-tenant PATCH still 200.",
+    "GET /api/reports/economy/{vehicle_id}: cross-tenant trend empty AND averages all null; own vehicle still returns trend + averages.",
+    "GET /api/reports/vehicle-timeline/{vehicle_id}: 404 cross-tenant, 200 with events for own vehicle.",
+    "GET /api/reports/weekly-recap: attacker gets empty=true; victim gets exactly its own 2 refuels / 2000 total.",
+    "GET /api/reports/service-reminders: attacker sees only its own vehicle with zeroed odometer/service data (no foreign refuels/logs/requests bleed).",
+    "GET /api/files/{path} with a normal cross-tenant Bearer token -> 404 (only the mfa_pending case is broken, see critical).",
+    "MFA tmp_token rejected with 401 on /api/super/stats and every get_current_user route.",
+    "POST /api/vehicles: duplicate plate that exists in another tenant now succeeds (compound unique index (account_id, number) confirmed in Mongo, legacy number_1 dropped); in-tenant duplicate still 400.",
+    "POST /api/account/delete removes the subscriptions row; /api/super/stats active_paid_subscriptions and monthly_recurring_revenue return to their pre-test values after deletion (assign paid plan -> +1 sub/+price, delete account -> back to baseline).",
+    "POST /api/service-requests with a foreign vehicle_id -> 400.",
+    "Same-tenant regression: invited driver sees the vehicle, logs refuel + receipt, reads own/tenant file, raises a service request; owner approves, edits/deletes refuels, bills, logs, documents and finally the vehicle - all 200."
+  ],
+  "test_report_links": [
+    "/app/backend/tests/test_tenant_security2.py",
+    "/app/backend/tests/test_same_tenant_regression.py",
+    "/app/backend/tests/test_mfa_queryauth.py",
+    "/app/backend/tests/db_state_check.py",
+    "/app/test_reports/pytest/iter12_all.xml",
+    "/app/test_reports/pytest/iter12_mfa.xml",
+    "/app/test_reports/pytest/iter12_sec2.xml",
+    "/app/test_reports/pytest/iter12_sametenant.xml",
+    "/app/test_reports/pytest/iter12_mfaqp.xml"
+  ],
+  "action_items": [
+    "CRITICAL: reject mfa_pending tokens in get_user_from_token() (server.py ~332) - the /api/files route currently accepts an MFA-challenge tmp_token and, as super_admin, serves any tenant's file. Also pop mfa_totp_secret there.",
+    "Delete password_resets for every member email (not just the owner) in POST /api/account/delete.",
+    "Make scope() fail-closed when a non-super user has no account_id.",
+    "Carry-over from iteration 11 (still open, non-security): PUT /api/vehicles full-replace defaults, legacy POST /api/auth/register, super-admin seed password rotation."
+  ],
+  "critical_code_review_comments": [
+    "Two independent auth resolvers exist (get_current_user and get_user_from_token) and they have drifted - the MFA fix was applied to only one. Make get_user_from_token delegate to a single shared validator so claim checks cannot diverge again.",
+    "scope() special-cases super_admin to an empty filter; combined with any auth path that resolves a super admin without full verification this turns every route into a cross-tenant read. Consider requiring an explicit opt-in flag for the super-admin bypass on data routes.",
+    "server.py is still ~3525 lines; split into routers.",
+    "Tenant-scoped collections still lack account_id indexes - every scoped list/aggregate is a collection scan."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_tenant_security2.py (new)",
+    "/app/backend/tests/test_same_tenant_regression.py (new)",
+    "/app/backend/tests/test_mfa_queryauth.py (new)",
+    "/app/backend/tests/db_state_check.py (new)"
+  ],
+  "success_rate": {"backend": "99% (98/99 tests passed; the single failure is the newly found mfa_pending /files bypass)", "frontend": "not tested (backend-only request)"},
+  "seed_data_creation": "Only throwaway tenants via /api/auth/signup (emails @qamail.co, accounts TEST_*), all removed by fixture teardown; `python tests/cleanup_test_data.py` run afterwards (0 accounts left, 0 stray users, 2 stray invitations purged, 0 orphan subscriptions). Default Account (6 vehicles) and Rakesh Garage untouched. Super-admin MFA enabled twice during testing and disabled again - final state MFA OFF (verified in Mongo).",
+  "should_call_test_agent_after_fix": true,
+  "should_main_agent_self_test": false,
+  "test_credentials": "/app/memory/test_credentials.md used as-is; admin@fueltrack.app/admin123, superadmin@fueltrack.app/super123, rakesh@test.com/pass1234 all log in successfully.",
+  "context_for_next_testing_agent": "Run from /app/backend: `python -m pytest tests/test_multitenant.py tests/test_tenant_security.py tests/test_tenant_security2.py tests/test_same_tenant_regression.py -q` (81 tests, all passing as of iteration 12), then serially `python -m pytest tests/test_mfa.py tests/test_mfa_queryauth.py -q -n 0` (11 pass + 1 known failure = the /files mfa_pending bypass). Finish with `python tests/cleanup_test_data.py` and optionally `python tests/db_state_check.py` (prints indexes, leftovers, orphan subs, super-admin mfa flag). Multipart uploads MUST use plain requests.post with only the Authorization header - the conftest session sets Content-Type: application/json which breaks multipart (422). Free plan allows only 1 vehicle, so any second POST /api/vehicles in a throwaway tenant returns 402 - use a fresh tenant for plate-collision tests. /app/backend/tests/backend_test.py is still the stale pre-multi-tenant suite (asserts role == 'admin') and was not run.",
+  "rca_of_the_issue": "The iteration-11 IDOR class was fixed by routing every single-document lookup through scope(user, {...}) and by rejecting mfa_pending in get_current_user; all of those are now verified closed. The remaining defect is drift between the two token resolvers: /api/files supports <img src>-style query-param auth via get_user_from_token(), which duplicates JWT decoding without the mfa_pending guard, and because scope() gives super admins an unfiltered query, an unverified MFA challenge token yields unrestricted cross-tenant file reads."
+}

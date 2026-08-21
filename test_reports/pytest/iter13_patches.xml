@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="6" skipped="0" tests="9" time="5.301" timestamp="2026-08-21T10:30:19.661680+00:00" hostname="agent-env-45e297b8-9047-4e18-b548-8859f39b8c25"><testcase classname="tests.test_iter13_patches.TestAccountDeleteResetCleanup" name="test_all_member_password_resets_removed" time="2.089" /><testcase classname="tests.test_iter13_patches.TestScopeFailClosed" name="test_user_without_account_id_sees_nothing" time="0.460" /><testcase classname="tests.test_iter13_patches.TestLegacyAdminEndpointsScoping" name="test_admin_users_list_is_tenant_scoped" time="0.790"><failure message="AssertionError: CROSS-TENANT LEAK: /admin/users returned 77 foreign users e.g. ['admvic_19a86caa@qamail.co', 'jaineel@jaineel.co', 'jaineel014@yahoo.com', 'e2e1787248528@t.co', 'driver1@test.com']&#10;assert not ['admvic_19a86caa@qamail.co', 'jaineel@jaineel.co', 'jaineel014@yahoo.com', 'e2e1787248528@t.co', 'driver1@test.com', 'rakesh@test.com', ...]">self = &lt;test_iter13_patches.TestLegacyAdminEndpointsScoping object at 0xfc69aa125ad0&gt;
+
+    def test_admin_users_list_is_tenant_scoped(self):
+        s = new_session(self.state["atk"]["token"])
+        r = s.get(f"{API}/admin/users", timeout=60)
+        assert r.status_code in (200, 403), r.text[:200]
+        if r.status_code == 403:
+            return
+        emails = [u.get("email") for u in r.json()]
+        leaked = [e for e in emails if e and e != self.state["atk"]["email"]]
+&gt;       assert not leaked, f"CROSS-TENANT LEAK: /admin/users returned {len(leaked)} foreign users e.g. {leaked[:5]}"
+E       AssertionError: CROSS-TENANT LEAK: /admin/users returned 77 foreign users e.g. ['admvic_19a86caa@qamail.co', 'jaineel@jaineel.co', 'jaineel014@yahoo.com', 'e2e1787248528@t.co', 'driver1@test.com']
+E       assert not ['admvic_19a86caa@qamail.co', 'jaineel@jaineel.co', 'jaineel014@yahoo.com', 'e2e1787248528@t.co', 'driver1@test.com', 'rakesh@test.com', ...]
+
+tests/test_iter13_patches.py:149: AssertionError</failure></testcase><testcase classname="tests.test_iter13_patches.TestLegacyAdminEndpointsScoping" name="test_admin_users_list_never_leaks_mfa_secret" time="0.462" /><testcase classname="tests.test_iter13_patches.TestLegacyAdminEndpointsScoping" name="test_password_resets_list_scoped" time="0.253"><failure message="AssertionError: CROSS-TENANT LEAK: /admin/password-resets exposes other tenants' requests&#10;assert 'admvic_19a86caa@qamail.co' not in ['admvic_19a86caa@qamail.co', 'test_dism_0b5311d4@example.com', 'test_forgot_bdf0bf32@example.com', 'test_dism_b8e22635@example.com', 'test_forgot_ae7fd606@example.com', 'test_dism_0903d9c1@example.com', ...]">self = &lt;test_iter13_patches.TestLegacyAdminEndpointsScoping object at 0xfc69aa126a90&gt;
+
+    def test_password_resets_list_scoped(self):
+        vic = self.state["vic"]
+        requests.post(f"{API}/auth/forgot-password", json={"email": vic["email"]}, timeout=60)
+        s = new_session(self.state["atk"]["token"])
+        r = s.get(f"{API}/admin/password-resets", timeout=60)
+        assert r.status_code in (200, 403), r.text[:200]
+        if r.status_code == 403:
+            return
+        emails = [d.get("email") for d in r.json()]
+&gt;       assert vic["email"] not in emails, "CROSS-TENANT LEAK: /admin/password-resets exposes other tenants' requests"
+E       AssertionError: CROSS-TENANT LEAK: /admin/password-resets exposes other tenants' requests
+E       assert 'admvic_19a86caa@qamail.co' not in ['admvic_19a86caa@qamail.co', 'test_dism_0b5311d4@example.com', 'test_forgot_bdf0bf32@example.com', 'test_dism_b8e22635@example.com', 'test_forgot_ae7fd606@example.com', 'test_dism_0903d9c1@example.com', ...]
+
+tests/test_iter13_patches.py:167: AssertionError</failure></testcase><testcase classname="tests.test_iter13_patches.TestLegacyAdminEndpointsScoping" name="test_cannot_suspend_or_activate_foreign_user" time="0.110"><failure message="AssertionError: DoS: attacker suspended a foreign tenant's owner (200)&#10;assert 200 in (403, 404)&#10; +  where 200 = &lt;Response [200]&gt;.status_code">self = &lt;test_iter13_patches.TestLegacyAdminEndpointsScoping object at 0xfc69aa127dd0&gt;
+
+    def test_cannot_suspend_or_activate_foreign_user(self):
+        vic = self.state["vic"]
+        s = new_session(self.state["atk"]["token"])
+        r = s.post(f"{API}/admin/users/{vic['user']['id']}/suspend", json={}, timeout=60)
+&gt;       assert r.status_code in (403, 404), f"DoS: attacker suspended a foreign tenant's owner ({r.status_code})"
+E       AssertionError: DoS: attacker suspended a foreign tenant's owner (200)
+E       assert 200 in (403, 404)
+E        +  where 200 = &lt;Response [200]&gt;.status_code
+
+tests/test_iter13_patches.py:173: AssertionError</failure></testcase><testcase classname="tests.test_iter13_patches.TestLegacyAdminEndpointsScoping" name="test_admin_create_user_gets_account_id" time="0.337"><failure message="AssertionError: POST /admin/users created a tenant-less (orphan) user&#10;assert None&#10; +  where None = &lt;built-in method get of dict object at 0xfc69a8f5a180&gt;('account_id')&#10; +    where &lt;built-in method get of dict object at 0xfc69a8f5a180&gt; = {'id': '664d7c77-861c-4b74-a08a-a341a18fbe3e', 'email': 'admcreate_3a865e81@qamail.co', 'name': 'X', 'role': 'user', ...}.get&#10; +      where {'id': '664d7c77-861c-4b74-a08a-a341a18fbe3e', 'email': 'admcreate_3a865e81@qamail.co', 'name': 'X', 'role': 'user', ...} = json()&#10; +        where json = &lt;Response [200]&gt;.json">self = &lt;test_iter13_patches.TestLegacyAdminEndpointsScoping object at 0xfc69aa127890&gt;
+
+    def test_admin_create_user_gets_account_id(self):
+        s = new_session(self.state["atk"]["token"])
+        email = f"admcreate_{uuid.uuid4().hex[:8]}@qamail.co"
+        r = s.post(f"{API}/admin/users", json={"name": "X", "email": email, "password": "pass1234", "role": "user"}, timeout=60)
+        if r.status_code == 200:
+            self.__class__.state["orphan_user_email"] = email
+&gt;           assert r.json().get("account_id"), "POST /admin/users created a tenant-less (orphan) user"
+E           AssertionError: POST /admin/users created a tenant-less (orphan) user
+E           assert None
+E            +  where None = &lt;built-in method get of dict object at 0xfc69a8f5a180&gt;('account_id')
+E            +    where &lt;built-in method get of dict object at 0xfc69a8f5a180&gt; = {'id': '664d7c77-861c-4b74-a08a-a341a18fbe3e', 'email': 'admcreate_3a865e81@qamail.co', 'name': 'X', 'role': 'user', ...}.get
+E            +      where {'id': '664d7c77-861c-4b74-a08a-a341a18fbe3e', 'email': 'admcreate_3a865e81@qamail.co', 'name': 'X', 'role': 'user', ...} = json()
+E            +        where json = &lt;Response [200]&gt;.json
+
+tests/test_iter13_patches.py:183: AssertionError</failure></testcase><testcase classname="tests.test_iter13_patches.TestLegacyAdminEndpointsScoping" name="test_cannot_reset_foreign_user_password" time="0.330"><failure message="AssertionError: TAKEOVER: attacker set foreign user's password (200)&#10;assert 200 in (403, 404)&#10; +  where 200 = &lt;Response [200]&gt;.status_code">self = &lt;test_iter13_patches.TestLegacyAdminEndpointsScoping object at 0xfc69aa127ed0&gt;
+
+    def test_cannot_reset_foreign_user_password(self):
+        vic = self.state["vic"]
+        s = new_session(self.state["atk"]["token"])
+        r = s.post(f"{API}/admin/users/{vic['user']['id']}/password", json={"new_password": "pwned12345"}, timeout=60)
+&gt;       assert r.status_code in (403, 404), f"TAKEOVER: attacker set foreign user's password ({r.status_code})"
+E       AssertionError: TAKEOVER: attacker set foreign user's password (200)
+E       assert 200 in (403, 404)
+E        +  where 200 = &lt;Response [200]&gt;.status_code
+
+tests/test_iter13_patches.py:191: AssertionError</failure></testcase><testcase classname="tests.test_iter13_patches.TestLegacyAdminEndpointsScoping" name="test_cannot_delete_foreign_user" time="0.390"><failure message="AssertionError: DESTRUCTIVE: attacker deleted a foreign tenant's owner (200)&#10;assert 200 in (403, 404)&#10; +  where 200 = &lt;Response [200]&gt;.status_code">self = &lt;test_iter13_patches.TestLegacyAdminEndpointsScoping object at 0xfc69aa130190&gt;
+
+    def test_cannot_delete_foreign_user(self):
+        vic = self.state["vic"]
+        s = new_session(self.state["atk"]["token"])
+        r = s.delete(f"{API}/admin/users/{vic['user']['id']}", timeout=60)
+&gt;       assert r.status_code in (403, 404), f"DESTRUCTIVE: attacker deleted a foreign tenant's owner ({r.status_code})"
+E       AssertionError: DESTRUCTIVE: attacker deleted a foreign tenant's owner (200)
+E       assert 200 in (403, 404)
+E        +  where 200 = &lt;Response [200]&gt;.status_code
+
+tests/test_iter13_patches.py:200: AssertionError</failure></testcase></testsuite></testsuites>
