@@ -28,6 +28,14 @@ export function AuthProvider({ children }) {
 
   const login = async (email, password) => {
     const { data } = await api.post("/auth/login", { email, password });
+    if (data.mfa_required) return data;
+    localStorage.setItem("ft_token", data.token);
+    setUser(data.user);
+    return data.user;
+  };
+
+  const mfaVerify = async (tmp_token, code) => {
+    const { data } = await api.post("/auth/mfa/verify", { tmp_token, code });
     localStorage.setItem("ft_token", data.token);
     setUser(data.user);
     return data.user;
@@ -67,7 +75,7 @@ export function AuthProvider({ children }) {
   };
 
   return (
-    <AuthCtx.Provider value={{ user, login, register, signup, acceptInvite, logout, formatApiError }}>
+    <AuthCtx.Provider value={{ user, login, mfaVerify, register, signup, acceptInvite, logout, formatApiError }}>
       {children}
     </AuthCtx.Provider>
   );

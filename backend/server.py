@@ -311,6 +311,8 @@ async def get_current_user(
         raise HTTPException(401, "Token expired")
     except pyjwt.InvalidTokenError:
         raise HTTPException(401, "Invalid token")
+    if payload.get("mfa_pending"):
+        raise HTTPException(401, "MFA verification required")
     user = await db.users.find_one({"id": payload["sub"]})
     if not user:
         raise HTTPException(401, "User not found")
@@ -318,7 +320,7 @@ async def get_current_user(
         raise HTTPException(403, "Account not active")
     user.pop("_id", None)
     user.pop("password_hash", None)
-    # Ensure account_id present (fall back to JWT claim for legacy tokens still valid)
+    user.pop("mfa_totp_secret", None)
     if not user.get("account_id"):
         user["account_id"] = payload.get("account_id")
     # Convenience booleans for the frontend
@@ -506,6 +508,18 @@ async def login(data: LoginIn):
         raise HTTPException(403, "Your account is awaiting admin approval.")
     if status == "suspended":
         raise HTTPException(403, "Your account has been suspended. Contact an admin.")
+    # If MFA is enabled, mint a short-lived "mfa_pending" token; require /auth/mfa/verify
+    if user.get("mfa_enabled") and user.get("mfa_totp_secret"):
+        tmp_payload = {
+            "sub": user["id"],
+            "email": user["email"],
+            "role": user["role"],
+            "mfa_pending": True,
+            "exp": now_utc() + timedelta(minutes=5),
+            "iat": now_utc(),
+        }
+        tmp = pyjwt.encode(tmp_payload, JWT_SECRET, algorithm=JWT_ALGO)
+        return {"mfa_required": True, "tmp_token": tmp}
     token = create_token(user["id"], user["email"], user["role"], user.get("account_id"))
     user.pop("_id", None)
     user.pop("password_hash", None)
@@ -695,6 +709,7 @@ async def create_vehicle(data: VehicleIn, admin: dict = Depends(require_admin)):
     aid = admin["account_id"]
     if await db.vehicles.find_one({"number": number, "account_id": aid}):
         raise HTTPException(400, "Vehicle number already exists")
+    await _enforce_vehicle_limit(admin)
     doc = data.model_dump()
     doc["number"] = number
     doc["id"] = str(uuid.uuid4())
@@ -708,25 +723,31 @@ async def create_vehicle(data: VehicleIn, admin: dict = Depends(require_admin)):
 @api.put("/vehicles/{vid}", response_model=VehicleOut)
 async def update_vehicle(vid: str, data: VehicleIn, admin: dict = Depends(require_admin)):
     number = data.number.strip().upper()
-    existing = await db.vehicles.find_one({"id": vid})
+    aid = admin["account_id"]
+    existing = await db.vehicles.find_one(scope(admin, {"id": vid}))
     if not existing:
         raise HTTPException(404, "Vehicle not found")
-    dup = await db.vehicles.find_one({"number": number, "id": {"$ne": vid}})
+    dup = await db.vehicles.find_one({"number": number, "account_id": aid, "id": {"$ne": vid}})
     if dup:
         raise HTTPException(400, "Another vehicle already uses this number")
     update = data.model_dump()
     update["number"] = number
-    await db.vehicles.update_one({"id": vid}, {"$set": update})
-    doc = await db.vehicles.find_one({"id": vid}, {"_id": 0})
+    await db.vehicles.update_one(scope(admin, {"id": vid}), {"$set": update})
+    doc = await db.vehicles.find_one(scope(admin, {"id": vid}), {"_id": 0})
     return doc
 
 
 @api.delete("/vehicles/{vid}")
 async def delete_vehicle(vid: str, admin: dict = Depends(require_admin)):
-    r = await db.vehicles.delete_one({"id": vid})
+    aid = admin["account_id"]
+    r = await db.vehicles.delete_one(scope(admin, {"id": vid}))
     if r.deleted_count == 0:
         raise HTTPException(404, "Vehicle not found")
-    await db.refuels.delete_many({"vehicle_id": vid})
+    await db.refuels.delete_many({"vehicle_id": vid, "account_id": aid})
+    await db.service_requests.delete_many({"vehicle_id": vid, "account_id": aid})
+    await db.service_bills.delete_many({"vehicle_id": vid, "account_id": aid})
+    await db.service_logs.delete_many({"vehicle_id": vid, "account_id": aid})
+    await db.vehicle_documents.delete_many({"vehicle_id": vid, "account_id": aid})
     return {"ok": True}
 
 
@@ -915,16 +936,17 @@ class RefuelPatch(BaseModel):
 
 @api.put("/refuels/{rid}", response_model=RefuelOut)
 async def update_refuel(rid: str, data: RefuelPatch, admin: dict = Depends(require_admin)):
-    doc = await db.refuels.find_one({"id": rid})
+    aid = admin["account_id"]
+    doc = await db.refuels.find_one(scope(admin, {"id": rid}))
     if not doc:
         raise HTTPException(404, "Refuel not found")
     patch = {k: v for k, v in data.model_dump().items() if v is not None}
     if "vehicle_id" in patch:
-        if not await db.vehicles.find_one({"id": patch["vehicle_id"]}):
+        if not await db.vehicles.find_one({"id": patch["vehicle_id"], "account_id": aid}):
             raise HTTPException(400, "Vehicle not found")
     if patch:
-        await db.refuels.update_one({"id": rid}, {"$set": patch})
-    doc = await db.refuels.find_one({"id": rid}, {"_id": 0})
+        await db.refuels.update_one(scope(admin, {"id": rid}), {"$set": patch})
+    doc = await db.refuels.find_one(scope(admin, {"id": rid}), {"_id": 0})
     doc = await _enrich_refuel(doc)
     return doc
 
@@ -958,13 +980,13 @@ async def list_refuels(
 
 @api.delete("/refuels/{rid}")
 async def delete_refuel(rid: str, user: dict = Depends(get_current_user)):
-    doc = await db.refuels.find_one({"id": rid})
+    doc = await db.refuels.find_one(scope(user, {"id": rid}))
     if not doc:
         raise HTTPException(404, "Refuel not found")
     # Only admin or the refuel's owner can delete
     if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
-    await db.refuels.delete_one({"id": rid})
+    await db.refuels.delete_one(scope(user, {"id": rid}))
     return {"ok": True}
 
 
@@ -976,7 +998,7 @@ _DOC_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "appl
 
 @api.post("/refuels/{rid}/receipt")
 async def upload_receipt(rid: str, file: UploadFile = File(...), user: dict = Depends(get_current_user)):
-    doc = await db.refuels.find_one({"id": rid})
+    doc = await db.refuels.find_one(scope(user, {"id": rid}))
     if not doc:
         raise HTTPException(404, "Refuel not found")
     if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
@@ -991,19 +1013,19 @@ async def upload_receipt(rid: str, file: UploadFile = File(...), user: dict = De
     path = f"{APP_NAME}/receipts/{doc.get('user_id') or 'unknown'}/{uuid.uuid4()}.{ext}"
     result = put_object(path, data, ct)
     stored_path = result.get("path", path)
-    await db.refuels.update_one({"id": rid}, {"$set": {"receipt_path": stored_path, "receipt_type": ct}})
+    await db.refuels.update_one(scope(user, {"id": rid}), {"$set": {"receipt_path": stored_path, "receipt_type": ct}})
     return {"ok": True, "receipt_path": stored_path}
 
 
 @api.delete("/refuels/{rid}/receipt")
 async def delete_receipt(rid: str, user: dict = Depends(get_current_user)):
-    doc = await db.refuels.find_one({"id": rid})
+    doc = await db.refuels.find_one(scope(user, {"id": rid}))
     if not doc:
         raise HTTPException(404, "Refuel not found")
     if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
     # Soft-delete: just clear the pointer (storage has no delete API)
-    await db.refuels.update_one({"id": rid}, {"$set": {"receipt_path": None, "receipt_type": None}})
+    await db.refuels.update_one(scope(user, {"id": rid}), {"$set": {"receipt_path": None, "receipt_type": None}})
     return {"ok": True}
 
 
@@ -1328,13 +1350,13 @@ async def approve_service_request(
     data: ServiceRequestUpdate = Body(default_factory=ServiceRequestUpdate),
     admin: dict = Depends(require_admin),
 ):
-    doc = await db.service_requests.find_one({"id": rid})
+    doc = await db.service_requests.find_one(scope(admin, {"id": rid}))
     if not doc:
         raise HTTPException(404, "Service request not found")
     if doc.get("status") != "pending":
         raise HTTPException(400, "Only pending requests can be approved")
     await db.service_requests.update_one(
-        {"id": rid},
+        scope(admin, {"id": rid}),
         {"$set": {"status": "approved", "decided_at": iso(now_utc()), "decided_by": admin["id"], "admin_note": data.admin_note}},
     )
     await _push_notification(
@@ -1353,13 +1375,13 @@ async def reject_service_request(
     data: ServiceRequestUpdate = Body(default_factory=ServiceRequestUpdate),
     admin: dict = Depends(require_admin),
 ):
-    doc = await db.service_requests.find_one({"id": rid})
+    doc = await db.service_requests.find_one(scope(admin, {"id": rid}))
     if not doc:
         raise HTTPException(404, "Service request not found")
     if doc.get("status") != "pending":
         raise HTTPException(400, "Only pending requests can be rejected")
     await db.service_requests.update_one(
-        {"id": rid},
+        scope(admin, {"id": rid}),
         {"$set": {"status": "rejected", "decided_at": iso(now_utc()), "decided_by": admin["id"], "admin_note": data.admin_note}},
     )
     await _push_notification(
@@ -1375,25 +1397,25 @@ async def reject_service_request(
 
 @api.post("/service-requests/{rid}/complete")
 async def complete_service_request(rid: str, user: dict = Depends(get_current_user)):
-    doc = await db.service_requests.find_one({"id": rid})
+    doc = await db.service_requests.find_one(scope(user, {"id": rid}))
     if not doc:
         raise HTTPException(404, "Not found")
     if not is_account_admin(user) and not is_super_admin(user) and doc.get("user_id") != user["id"]:
         raise HTTPException(403, "Not allowed")
     if doc.get("status") != "approved":
         raise HTTPException(400, "Only approved requests can be marked completed")
-    await db.service_requests.update_one({"id": rid}, {"$set": {"status": "completed", "completed_at": iso(now_utc())}})
+    await db.service_requests.update_one(scope(user, {"id": rid}), {"$set": {"status": "completed", "completed_at": iso(now_utc())}})
     return {"ok": True}
 
 
 @api.delete("/service-requests/{rid}")
 async def delete_service_request(rid: str, user: dict = Depends(get_current_user)):
-    doc = await db.service_requests.find_one({"id": rid})
+    doc = await db.service_requests.find_one(scope(user, {"id": rid}))
     if not doc:
         raise HTTPException(404, "Not found")
     if not is_account_admin(user) and not is_super_admin(user) and (doc.get("user_id") != user["id"] or doc.get("status") != "pending"):
         raise HTTPException(403, "Not allowed")
-    await db.service_requests.delete_one({"id": rid})
+    await db.service_requests.delete_one(scope(user, {"id": rid}))
     return {"ok": True}
 
 
@@ -1791,6 +1813,7 @@ async def invite_member(data: InviteIn, user: dict = Depends(require_admin)):
     email = data.email.lower().strip()
     if await db.users.find_one({"email": email}):
         raise HTTPException(400, "This email already belongs to a user")
+    await _enforce_member_limit(user)
     # Rescind any prior pending invite for this email
     await db.invitations.delete_many({"account_id": aid, "email": email, "accepted": {"$ne": True}})
     token = base64.urlsafe_b64encode(os.urandom(24)).rstrip(b"=").decode("ascii")
@@ -1897,6 +1920,377 @@ async def remove_member(user_id: str, user: dict = Depends(require_admin)):
         raise HTTPException(400, "The Account Owner cannot be removed")
     await db.users.delete_one({"id": user_id, "account_id": aid})
     return {"ok": True}
+
+
+# ---------- Plans & Subscriptions (Phase 2 — entitlements) ----------
+DEFAULT_PLANS = [
+    {
+        "id": "free",
+        "name": "Free",
+        "price_monthly": 0, "price_annual": 0, "currency": "INR", "tax_pct": 0, "trial_days": 0,
+        "vehicle_limit": 1, "member_limit": 5, "commercial_ok": False,
+        "ai_ocr_limit": 30, "ai_ask_limit": 20, "storage_mb": 200,
+        "export_enabled": True, "reports_enabled": True,
+        "feature_flags": {"ev_charging": True, "component_tracking": False, "vehicle_health": False},
+        "is_default": True, "active": True,
+    },
+    {
+        "id": "pro",
+        "name": "FuelTrack Pro",
+        "price_monthly": 299, "price_annual": 2999, "currency": "INR", "tax_pct": 18, "trial_days": 14,
+        "vehicle_limit": 5, "member_limit": 20, "commercial_ok": False,
+        "ai_ocr_limit": 500, "ai_ask_limit": 300, "storage_mb": 2048,
+        "export_enabled": True, "reports_enabled": True,
+        "feature_flags": {"ev_charging": True, "component_tracking": True, "vehicle_health": True},
+        "is_default": False, "active": True,
+    },
+    {
+        "id": "business",
+        "name": "FuelTrack Business",
+        "price_monthly": 999, "price_annual": 9999, "currency": "INR", "tax_pct": 18, "trial_days": 30,
+        "vehicle_limit": 50, "member_limit": 20, "commercial_ok": True,
+        "ai_ocr_limit": 5000, "ai_ask_limit": 3000, "storage_mb": 10240,
+        "export_enabled": True, "reports_enabled": True,
+        "feature_flags": {"ev_charging": True, "component_tracking": True, "vehicle_health": True, "fleet_reports": True},
+        "is_default": False, "active": True,
+    },
+]
+
+
+class PlanIn(BaseModel):
+    id: str
+    name: str
+    price_monthly: float = 0
+    price_annual: float = 0
+    currency: str = "INR"
+    tax_pct: float = 0
+    trial_days: int = 0
+    vehicle_limit: int = 1
+    member_limit: int = 5
+    commercial_ok: bool = False
+    ai_ocr_limit: int = 30
+    ai_ask_limit: int = 20
+    storage_mb: int = 200
+    export_enabled: bool = True
+    reports_enabled: bool = True
+    feature_flags: dict = {}
+    is_default: bool = False
+    active: bool = True
+
+
+@api.get("/plans")
+async def list_public_plans():
+    return await db.plans.find({"active": True}, {"_id": 0}).sort("price_monthly", 1).to_list(50)
+
+
+@api.get("/super/plans")
+async def list_all_plans(_: dict = Depends(require_super_admin)):
+    return await db.plans.find({}, {"_id": 0}).sort("price_monthly", 1).to_list(50)
+
+
+@api.post("/super/plans")
+async def create_or_update_plan(data: PlanIn, sa: dict = Depends(require_super_admin)):
+    doc = data.model_dump()
+    doc["updated_at"] = iso(now_utc())
+    doc["updated_by"] = sa["id"]
+    await db.plans.update_one({"id": doc["id"]}, {"$set": doc}, upsert=True)
+    await _audit(sa, "plan_upsert", "plans", doc["id"], {"name": doc["name"]})
+    return await db.plans.find_one({"id": doc["id"]}, {"_id": 0})
+
+
+@api.delete("/super/plans/{plan_id}")
+async def delete_plan(plan_id: str, sa: dict = Depends(require_super_admin)):
+    if plan_id == "free":
+        raise HTTPException(400, "The Free plan cannot be deleted")
+    subs = await db.subscriptions.count_documents({"plan_id": plan_id, "status": {"$in": ["active", "trialing"]}})
+    if subs:
+        raise HTTPException(400, f"{subs} active subscriptions still use this plan")
+    await db.plans.delete_one({"id": plan_id})
+    await _audit(sa, "plan_delete", "plans", plan_id, {})
+    return {"ok": True}
+
+
+async def _get_subscription(account_id: str) -> dict:
+    sub = await db.subscriptions.find_one({"account_id": account_id}, {"_id": 0})
+    if sub:
+        return sub
+    # No subscription yet — return an implicit Free row
+    return {"account_id": account_id, "plan_id": "free", "status": "active", "provider": "implicit"}
+
+
+async def _get_plan_for_account(account_id: str) -> dict:
+    sub = await _get_subscription(account_id)
+    plan = await db.plans.find_one({"id": sub.get("plan_id", "free")}, {"_id": 0})
+    return plan or await db.plans.find_one({"id": "free"}, {"_id": 0}) or {}
+
+
+async def _enforce_vehicle_limit(user: dict):
+    if is_super_admin(user):
+        return
+    aid = user["account_id"]
+    plan = await _get_plan_for_account(aid)
+    limit = int(plan.get("vehicle_limit") or 1)
+    count = await db.vehicles.count_documents({"account_id": aid})
+    if count >= limit:
+        raise HTTPException(402, f"Your {plan.get('name', 'plan')} allows {limit} vehicle(s). Upgrade to add more.")
+
+
+async def _enforce_member_limit(user: dict):
+    if is_super_admin(user):
+        return
+    aid = user["account_id"]
+    plan = await _get_plan_for_account(aid)
+    limit = int(plan.get("member_limit") or 5)
+    count = await db.users.count_documents({"account_id": aid})
+    pending = await db.invitations.count_documents({"account_id": aid, "accepted": {"$ne": True}})
+    if count + pending >= limit:
+        raise HTTPException(402, f"Your {plan.get('name', 'plan')} allows {limit} members (including pending invites). Upgrade to invite more.")
+
+
+@api.get("/entitlements")
+async def get_entitlements(user: dict = Depends(get_current_user)):
+    if is_super_admin(user):
+        return {"plan": {"id": "super_admin"}, "subscription": {"status": "active"}, "usage": {}}
+    aid = user["account_id"]
+    plan = await _get_plan_for_account(aid)
+    sub = await _get_subscription(aid)
+    usage = {
+        "vehicles": await db.vehicles.count_documents({"account_id": aid}),
+        "members": await db.users.count_documents({"account_id": aid}),
+        "pending_invites": await db.invitations.count_documents({"account_id": aid, "accepted": {"$ne": True}}),
+        "refuels_total": await db.refuels.count_documents({"account_id": aid}),
+    }
+    return {"plan": plan, "subscription": sub, "usage": usage}
+
+
+# ---------- Audit + Super Admin console ----------
+async def _audit(actor: dict, action: str, target_collection: str, target_id: Optional[str] = None, details: Optional[dict] = None, account_id: Optional[str] = None) -> None:
+    try:
+        await db.audit_events.insert_one({
+            "id": str(uuid.uuid4()),
+            "account_id": account_id or actor.get("account_id"),
+            "actor_user_id": actor.get("id"),
+            "actor_email": actor.get("email"),
+            "action": action,
+            "target_collection": target_collection,
+            "target_id": target_id,
+            "details": details or {},
+            "created_at": iso(now_utc()),
+        })
+    except Exception as e:
+        logger.warning("audit write failed: %s", e)
+
+
+@api.get("/super/stats")
+async def super_stats(sa: dict = Depends(require_super_admin)):
+    now = now_utc()
+    since_month = now - timedelta(days=30)
+    active_subs = await db.subscriptions.count_documents({"status": {"$in": ["active", "trialing"]}, "plan_id": {"$ne": "free"}})
+    plans = {p["id"]: p for p in await db.plans.find({}, {"_id": 0}).to_list(50)}
+    mrr = 0
+    async for s in db.subscriptions.find({"status": "active", "plan_id": {"$ne": "free"}}, {"_id": 0}):
+        p = plans.get(s["plan_id"], {})
+        mrr += p.get("price_monthly") or 0
+    return {
+        "accounts_total": await db.accounts.count_documents({}),
+        "accounts_active": await db.accounts.count_documents({"status": "active"}),
+        "accounts_suspended": await db.accounts.count_documents({"status": "suspended"}),
+        "accounts_new_30d": await db.accounts.count_documents({"created_at": {"$gte": iso(since_month)}}),
+        "users_total": await db.users.count_documents({}),
+        "users_super": await db.users.count_documents({"role": "super_admin"}),
+        "vehicles_total": await db.vehicles.count_documents({}),
+        "refuels_total": await db.refuels.count_documents({}),
+        "refuels_30d": await db.refuels.count_documents({"created_at": {"$gte": iso(since_month)}}),
+        "documents_total": await db.vehicle_documents.count_documents({}),
+        "notifications_30d": await db.notifications.count_documents({"created_at": {"$gte": iso(since_month)}}),
+        "active_paid_subscriptions": active_subs,
+        "monthly_recurring_revenue": round(mrr, 2),
+        "audit_events_30d": await db.audit_events.count_documents({"created_at": {"$gte": iso(since_month)}}),
+    }
+
+
+@api.get("/super/accounts")
+async def super_list_accounts(q: Optional[str] = None, sa: dict = Depends(require_super_admin)):
+    filt: dict = {}
+    if q:
+        filt = {"$or": [
+            {"name": {"$regex": q, "$options": "i"}},
+            {"billing_email": {"$regex": q, "$options": "i"}},
+        ]}
+    accounts = await db.accounts.find(filt, {"_id": 0}).sort("created_at", -1).to_list(500)
+    for a in accounts:
+        a["user_count"] = await db.users.count_documents({"account_id": a["id"]})
+        a["vehicle_count"] = await db.vehicles.count_documents({"account_id": a["id"]})
+        a["refuel_count"] = await db.refuels.count_documents({"account_id": a["id"]})
+        sub = await db.subscriptions.find_one({"account_id": a["id"]}, {"_id": 0})
+        a["subscription"] = sub or {"plan_id": a.get("plan_id") or "free", "status": "active", "provider": "implicit"}
+    return accounts
+
+
+@api.get("/super/accounts/{aid}")
+async def super_get_account(aid: str, sa: dict = Depends(require_super_admin)):
+    account = await db.accounts.find_one({"id": aid}, {"_id": 0})
+    if not account:
+        raise HTTPException(404, "Account not found")
+    users = await db.users.find({"account_id": aid}, {"_id": 0, "password_hash": 0}).to_list(500)
+    vehicles = await db.vehicles.find({"account_id": aid}, {"_id": 0}).to_list(500)
+    subscription = await _get_subscription(aid)
+    plan = await db.plans.find_one({"id": subscription["plan_id"]}, {"_id": 0})
+    await _audit(sa, "super_view_account", "accounts", aid, {}, account_id=aid)
+    return {"account": account, "users": users, "vehicles": vehicles, "subscription": subscription, "plan": plan}
+
+
+class AccountStatusIn(BaseModel):
+    status: Literal["active", "suspended"]
+
+
+@api.post("/super/accounts/{aid}/status")
+async def super_change_account_status(aid: str, data: AccountStatusIn, sa: dict = Depends(require_super_admin)):
+    if aid == "default" and data.status == "suspended":
+        raise HTTPException(400, "The Default Account cannot be suspended")
+    r = await db.accounts.update_one({"id": aid}, {"$set": {"status": data.status, "updated_at": iso(now_utc())}})
+    if r.matched_count == 0:
+        raise HTTPException(404, "Account not found")
+    # Also suspend/reactivate every user in the account so they cannot log in
+    user_status = "suspended" if data.status == "suspended" else "active"
+    await db.users.update_many({"account_id": aid}, {"$set": {"status": user_status}})
+    await _audit(sa, f"account_{data.status}", "accounts", aid, {}, account_id=aid)
+    return {"ok": True, "status": data.status}
+
+
+class AssignPlanIn(BaseModel):
+    plan_id: str
+    status: Literal["active", "trialing", "past_due", "canceled"] = "active"
+    trial_ends_at: Optional[str] = None
+    current_period_end: Optional[str] = None
+    provider: Literal["manual", "stripe", "razorpay", "play", "apple"] = "manual"
+    provider_ref: Optional[str] = None
+
+
+@api.post("/super/accounts/{aid}/subscription")
+async def super_assign_subscription(aid: str, data: AssignPlanIn, sa: dict = Depends(require_super_admin)):
+    if not await db.accounts.find_one({"id": aid}):
+        raise HTTPException(404, "Account not found")
+    if not await db.plans.find_one({"id": data.plan_id}):
+        raise HTTPException(400, "Unknown plan")
+    now = iso(now_utc())
+    doc = {
+        "id": str(uuid.uuid4()),
+        "account_id": aid,
+        "plan_id": data.plan_id,
+        "status": data.status,
+        "current_period_start": now,
+        "current_period_end": data.current_period_end,
+        "trial_ends_at": data.trial_ends_at,
+        "provider": data.provider,
+        "provider_ref": data.provider_ref,
+        "updated_at": now,
+    }
+    await db.subscriptions.update_one({"account_id": aid}, {"$set": doc}, upsert=True)
+    await db.accounts.update_one({"id": aid}, {"$set": {"plan_id": data.plan_id, "updated_at": now}})
+    await _audit(sa, "assign_plan", "subscriptions", aid, {"plan_id": data.plan_id, "status": data.status}, account_id=aid)
+    return doc
+
+
+@api.get("/super/audit")
+async def super_audit_events(
+    limit: int = 100,
+    account_id: Optional[str] = None,
+    action: Optional[str] = None,
+    _: dict = Depends(require_super_admin),
+):
+    q: dict = {}
+    if account_id:
+        q["account_id"] = account_id
+    if action:
+        q["action"] = action
+    events = await db.audit_events.find(q, {"_id": 0}).sort("created_at", -1).to_list(max(1, min(500, limit)))
+    return events
+
+
+@api.post("/super/impersonate/{aid}")
+async def super_impersonate(aid: str, sa: dict = Depends(require_super_admin)):
+    account = await db.accounts.find_one({"id": aid})
+    if not account:
+        raise HTTPException(404, "Account not found")
+    owner = await db.users.find_one({"id": account.get("owner_user_id")})
+    if not owner:
+        # Fall back to any account_owner in that account
+        owner = await db.users.find_one({"account_id": aid, "role": "account_owner"}) or await db.users.find_one({"account_id": aid})
+    if not owner:
+        raise HTTPException(404, "No owner user exists for that account")
+    token = create_token(owner["id"], owner["email"], owner["role"], aid)
+    await _audit(sa, "impersonate", "accounts", aid, {"as_user_id": owner["id"], "as_email": owner["email"]}, account_id=aid)
+    return {"token": token, "as_email": owner["email"], "account_name": account.get("name")}
+
+
+# ---------- MFA (TOTP) for Super Admin ----------
+class MfaEnableIn(BaseModel):
+    code: str
+
+
+class MfaVerifyIn(BaseModel):
+    tmp_token: str
+    code: str
+
+
+@api.get("/admin/mfa/setup")
+async def mfa_setup(user: dict = Depends(require_super_admin)):
+    """Generate a new TOTP secret (not persisted until verified)."""
+    import pyotp
+    secret = pyotp.random_base32()
+    otpauth = pyotp.totp.TOTP(secret).provisioning_uri(name=user["email"], issuer_name="FuelTrack")
+    return {"secret": secret, "otpauth_url": otpauth}
+
+
+@api.post("/admin/mfa/enable")
+async def mfa_enable(data: dict = Body(...), user: dict = Depends(require_super_admin)):
+    import pyotp
+    secret = (data or {}).get("secret") or ""
+    code = (data or {}).get("code") or ""
+    if not secret or not code:
+        raise HTTPException(400, "secret and code are required")
+    if not pyotp.TOTP(secret).verify(code, valid_window=1):
+        raise HTTPException(400, "Invalid verification code")
+    await db.users.update_one({"id": user["id"]}, {"$set": {"mfa_totp_secret": secret, "mfa_enabled": True}})
+    await _audit(user, "mfa_enable", "users", user["id"], {})
+    return {"ok": True}
+
+
+@api.post("/admin/mfa/disable")
+async def mfa_disable(data: MfaEnableIn, user: dict = Depends(require_super_admin)):
+    stored = await db.users.find_one({"id": user["id"]}, {"mfa_totp_secret": 1})
+    secret = (stored or {}).get("mfa_totp_secret")
+    if not secret:
+        raise HTTPException(400, "MFA is not enabled")
+    import pyotp
+    if not pyotp.TOTP(secret).verify(data.code, valid_window=1):
+        raise HTTPException(400, "Invalid verification code")
+    await db.users.update_one({"id": user["id"]}, {"$unset": {"mfa_totp_secret": ""}, "$set": {"mfa_enabled": False}})
+    await _audit(user, "mfa_disable", "users", user["id"], {})
+    return {"ok": True}
+
+
+@api.post("/auth/mfa/verify")
+async def mfa_verify(data: MfaVerifyIn):
+    try:
+        payload = pyjwt.decode(data.tmp_token, JWT_SECRET, algorithms=[JWT_ALGO])
+    except pyjwt.InvalidTokenError:
+        raise HTTPException(401, "Invalid session token")
+    if not payload.get("mfa_pending"):
+        raise HTTPException(400, "This session does not require MFA")
+    user = await db.users.find_one({"id": payload["sub"]})
+    if not user:
+        raise HTTPException(401, "User not found")
+    secret = user.get("mfa_totp_secret") or ""
+    import pyotp
+    if not secret or not pyotp.TOTP(secret).verify(data.code, valid_window=1):
+        raise HTTPException(401, "Invalid MFA code")
+    token = create_token(user["id"], user["email"], user["role"], user.get("account_id"))
+    user.pop("_id", None); user.pop("password_hash", None); user.pop("mfa_totp_secret", None)
+    user["is_admin"] = user.get("role") in ACCOUNT_ADMIN_ROLES or user.get("role") == "super_admin"
+    user["is_super_admin"] = user.get("role") == "super_admin"
+    return {"token": token, "user": user}
 
 
 # ---------- Web Push Subscriptions ----------
@@ -2906,7 +3300,12 @@ async def on_start():
     await db.users.create_index("email", unique=True)
     await db.users.create_index("id", unique=True)
     await db.vehicles.create_index("id", unique=True)
-    await db.vehicles.create_index("number", unique=True)
+    # Drop legacy global-unique number index if present, replace with compound (account_id, number)
+    try:
+        await db.vehicles.drop_index("number_1")
+    except Exception:
+        pass
+    await db.vehicles.create_index([("account_id", 1), ("number", 1)], unique=True)
     await db.refuels.create_index("id", unique=True)
     await db.refuels.create_index([("vehicle_id", 1), ("refuelled_at", -1)])
     await db.password_resets.create_index("id", unique=True)
@@ -2935,6 +3334,12 @@ async def on_start():
     await db.legal_pages.create_index("slug", unique=True)
     await db.audit_events.create_index([("account_id", 1), ("created_at", -1)])
     await db.audit_events.create_index([("actor_user_id", 1), ("created_at", -1)])
+    await db.plans.create_index("id", unique=True)
+    await db.subscriptions.create_index("account_id", unique=True)
+    # Seed default plans (idempotent)
+    for p in DEFAULT_PLANS:
+        p = {**p, "updated_at": iso(now_utc())}
+        await db.plans.update_one({"id": p["id"]}, {"$setOnInsert": p}, upsert=True)
     # seed default fuel prices
     if not await db.settings.find_one({"key": "fuel_prices"}):
         await db.settings.insert_one({

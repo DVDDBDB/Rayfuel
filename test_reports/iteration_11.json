@@ -1,0 +1,64 @@
+{
+  "summary": "Backend-only regression after the multi-tenant SaaS refactor (Phase 0-3 + MFA + Legal Editor). Wrote 3 new pytest suites (62 tests): tenant isolation, public signup, invitations, plans, entitlements, super-admin console, impersonation, audit, legal editor, operator config, DPDP export/delete (test_multitenant.py); cross-tenant IDOR/leak probes with throwaway victim/attacker tenants (test_tenant_security.py); TOTP MFA lifecycle for super admin (test_mfa.py). 53/62 passed. Every failure is a genuine backend defect - 4 of them are security issues (cross-tenant write IDOR on 4 resources, cross-tenant report data leak, MFA challenge bypass) plus a 500 caused by a globally-unique vehicle number index. All feature flows requested in the review (signup, invites, plans, entitlement 402s, super console, impersonation, audit, legal editor, MFA login challenge, export/delete, role flags) work as specified.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "PUT /api/vehicles/{vid} and DELETE /api/vehicles/{vid}", "issue": "No tenant scoping. Any account_owner/account_admin of tenant B can rename/re-plate or DELETE tenant A's vehicle (verified 200 OK; the delete also cascades db.refuels.delete_many({vehicle_id}) wiping the victim's fuel history). Fix: filter with scope(user, {'id': vid}).", "priority": "CRITICAL"},
+      {"endpoint": "PUT /api/refuels/{rid}, DELETE /api/refuels/{rid}", "issue": "find_one({'id': rid}) is unscoped, so another tenant's admin can edit/delete foreign refuels (200 OK). The delete path's ownership check passes because is_account_admin() is true for the attacker in his own tenant.", "priority": "CRITICAL"},
+      {"endpoint": "PUT /api/service-bills/{bid}, DELETE /api/service-bills/{bid}, DELETE /api/service-logs/{lid}", "issue": "Same unscoped lookup - cross-tenant update/delete returns 200. Service-request approve/reject/complete/delete and PATCH/DELETE /api/documents/{doc_id} use the same unscoped pattern and are almost certainly affected too (not exercised because they need uploads/approvals).", "priority": "CRITICAL"},
+      {"endpoint": "GET /api/reports/economy/{vehicle_id}", "issue": "Data leak: the averages aggregation queries only {'vehicle_id': ...} without account_id, so any authenticated user of any tenant gets another tenant's km/litres/amount/mileage/cost_per_km for week/month/year (reproduced: 200 with count=2 and full figures). 'trend' is scoped, averages are not.", "priority": "CRITICAL"},
+      {"endpoint": "POST /api/auth/login -> tmp_token (MFA)", "issue": "MFA bypass: get_current_user does not reject tokens carrying mfa_pending=true, so the short-lived tmp_token returned by the MFA challenge is accepted as a full session token (GET /api/super/stats returned 200 with only email+password, no TOTP code). Fix: raise 401 in get_current_user when payload.get('mfa_pending').", "priority": "CRITICAL"},
+      {"endpoint": "POST /api/vehicles", "issue": "500 Internal Server Error (pymongo DuplicateKeyError E11000 index number_1) when a new tenant registers a plate number that already exists in another tenant. The startup index db.vehicles.create_index('number', unique=True) is global; it must be a compound unique index on (account_id, number). Blocks real signups for common/duplicated plates and leaks a 500.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "POST /api/account/delete", "issue": "Does not delete the tenant's subscriptions (or password_resets) row. Verified 5 orphan 'pro' subscriptions survived account deletion and inflated GET /api/super/stats monthly_recurring_revenue by INR 1495. Also super_stats MRR should join against existing accounts."},
+      {"endpoint": "PUT /api/vehicles/{vid}", "issue": "Full-replace semantics with Pydantic defaults: any field omitted by the client (initial_odometer, service_interval_km/months) is silently reset to the model default, so a partial UI save can wipe service-interval config. Consider a PATCH-style optional model."},
+      {"endpoint": "PUT /api/vehicles/{vid}", "issue": "Duplicate-number check is unscoped ({'number': n, 'id': {'$ne': vid}}), so a tenant gets a spurious 400 'Another vehicle already uses this number' because of a plate owned by a different tenant."},
+      {"endpoint": "POST /api/auth/register (legacy, deprecated)", "issue": "Still live and creates a user with NO account_id; the startup backfill then stamps account_id='default', silently granting a self-registered stranger membership of the Default Account once an admin approves them. Recommend removing the route or forcing account_id/status handling."},
+      {"endpoint": "DELETE /api/vehicles/{vid}", "issue": "Cascade deletes refuels only - vehicle_documents, service_bills, service_logs and service_requests for that vehicle are orphaned."},
+      {"endpoint": "startup seed (super admin)", "issue": "Unlike the legacy admin seed, the super-admin seed never re-hashes the password when SUPER_ADMIN_PASSWORD changes, so rotating the env var has no effect on an existing user."},
+      {"endpoint": "GET /api/reports/vehicle-timeline/{vehicle_id}", "issue": "Returns 200 (empty events) for a vehicle_id owned by another tenant instead of 404 - existence oracle. Events themselves are correctly scoped."},
+      {"endpoint": "GET /api/admin/mfa/setup + POST /api/admin/mfa/enable", "issue": "Works, but enable() requires the client to echo back the secret (setup does not persist it). Contract differs from the review description ('enable with correct code'); frontend must keep the secret in memory - fine, but document it."}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/conftest.py",
+    "/app/backend/tests/test_multitenant.py",
+    "/app/backend/tests/test_tenant_security.py",
+    "/app/backend/tests/test_mfa.py",
+    "/app/backend/tests/cleanup_test_data.py",
+    "/app/test_reports/pytest/pytest_results.xml",
+    "/app/test_reports/pytest/mfa_results.xml"
+  ],
+  "action_items": [
+    "Scope every by-id lookup to the tenant: vehicles PUT/DELETE, refuels PUT/DELETE, service-bills PUT/DELETE, service-logs DELETE, service-requests approve/reject/complete/delete, documents PATCH/DELETE, receipts upload/delete - use scope(user, {'id': X}) instead of find_one({'id': X}).",
+    "Scope the averages aggregation in GET /api/reports/economy/{vehicle_id} (and audit every other report query) by account_id.",
+    "Reject mfa_pending JWTs in get_current_user - the MFA challenge is currently bypassable.",
+    "Replace the global unique index on vehicles.number with a compound unique index on (account_id, number) and drop the old number_1 index; also scope the duplicate check in update_vehicle.",
+    "Delete the subscriptions row (and password_resets) in POST /api/account/delete, and compute MRR only for subscriptions whose account still exists.",
+    "Remove or lock down the deprecated POST /api/auth/register (users created without account_id get backfilled into the Default Account).",
+    "Extend the vehicle delete cascade to documents/bills/logs/service-requests."
+  ],
+  "critical_code_review_comments": [
+    "server.py is 3502 lines - split into routers (auth, tenants, vehicles, refuels, service, reports, super_admin, legal) before it grows further.",
+    "The tenant boundary is enforced ad hoc: list endpoints use scope() but almost every single-document endpoint uses a raw find_one({'id': ...}). Introduce a shared helper (e.g. get_owned(coll, id, user)) and use it everywhere so this class of IDOR cannot reappear.",
+    "is_account_admin() is used as an authorisation check on foreign documents (refuels/service-logs delete): being an admin of your OWN tenant currently grants write access to any tenant's row.",
+    "Entitlement enforcement is only wired into POST /api/vehicles and /members/invite; storage_mb, ai_ocr_limit, ai_ask_limit, export_enabled and commercial_ok in the plan documents are never enforced anywhere.",
+    "Tenant-scoped collections lack account_id indexes (vehicles/refuels/service_* only index id/vehicle_id) - every scoped list query is a collection scan as tenants grow.",
+    "VehicleOut/RefuelOut omit account_id, which makes tenant leaks invisible to API consumers and to tests; consider returning account_id (or at least keeping it in internal responses)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/conftest.py (new)",
+    "/app/backend/tests/test_multitenant.py (new)",
+    "/app/backend/tests/test_tenant_security.py (new)",
+    "/app/backend/tests/test_mfa.py (new)",
+    "/app/backend/tests/cleanup_test_data.py (new)"
+  ],
+  "success_rate": {"backend": "85% (53/62 tests; 9 failures = 6 security/scoping defects + 1 duplicate-plate 500, all reproducible)", "frontend": "not tested (backend-only request)"},
+  "seed_data_creation": "Only throwaway tenants created via /api/auth/signup with emails @qamail.co and account names prefixed TEST_; all are removed by per-class teardown (self-service /api/account/delete). Verified afterwards: 0 leftover TEST_ accounts, 0 stray @qamail.co users, Default Account still has its 6 vehicles, Rakesh Garage untouched. Also cleaned 5 orphan subscription rows left behind by the /account/delete bug (run `python /app/backend/tests/cleanup_test_data.py` after any future run).",
+  "should_call_test_agent_after_fix": true,
+  "should_main_agent_self_test": false,
+  "test_credentials": "Used /app/memory/test_credentials.md as-is: admin@fueltrack.app/admin123 (Default Account owner, role=account_owner, account_id=default), superadmin@fueltrack.app/super123 (role=super_admin, account_id=null), rakesh@test.com/pass1234 (Rakesh Garage owner). All three log in successfully; MFA was enabled and disabled again on the super admin during testing (final state: MFA OFF, plain login returns a token).",
+  "context_for_next_testing_agent": "Run `python -m pytest tests/test_multitenant.py tests/test_tenant_security.py -q` from /app/backend (pytest.ini forces -n 2 loadscope), then `python -m pytest tests/test_mfa.py -n 0` separately - the MFA suite must be serial because it temporarily enables MFA on the shared super-admin account (teardown always disables it). Finish with `python tests/cleanup_test_data.py`. VERIFIED WORKING: tenant isolation for /vehicles, /refuels, /reports/summary, /documents/status, /members, /account/export; signup (accept_terms/privacy 400 gates, duplicate 400, short password 400); invite -> public preview -> accept -> JWT -> same-tenant vehicle visibility, token reuse 400, driver blocked from /members (403); GET /plans (free 1/5, pro 5/20, business 50/20) and super plan upsert/delete with free-plan delete guard; Free-plan 402 on 2nd vehicle and on the 5th member (owner + 4 pending invites); super stats/accounts/detail/search, suspend+reactivate (suspends users too, blocks existing tokens), default-account suspend guard 400, plan assignment reflected in /entitlements, audit contains impersonate/plan_upsert/assign_plan/super_view_account/mfa_enable/mfa_disable/account_deleted; impersonation JWT resolves to the account owner; 12 legal pages + super-only PATCH + operator config with 403 for account_owner; export/delete (confirm_email mismatch 400, default account 400, wipe + audit event OK). STILL FAILING (product bugs, not test bugs): cross-tenant PUT/DELETE on vehicles, refuels, service-bills, service-logs; economy report averages leak; mfa_pending tmp_token accepted as a session token; duplicate plate across tenants -> 500. NOTE: /app/backend/tests/backend_test.py is the pre-multi-tenant suite and is now stale (asserts user role == 'admin'); it was NOT run this iteration and needs updating to role='account_owner'.",
+  "rca_of_the_issue": "The refactor added a scope() helper and applied it to collection LIST queries, but single-document routes were left on their original single-tenant lookups (find_one({'id': X})), and role checks like is_account_admin(user) evaluate the caller's own role rather than ownership of the target document - hence the cross-tenant write IDORs. The economy report leak has the same root cause in an aggregation filter. The MFA bypass is because the mfa_pending claim is only inspected by /auth/mfa/verify, not by get_current_user, so the challenge token doubles as a session token. The duplicate-plate 500 comes from the legacy global unique index vehicles.number_1 which was never converted to a per-account compound index when account_id was introduced."
+}

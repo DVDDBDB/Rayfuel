@@ -7,11 +7,13 @@ import { toast } from "sonner";
 const HERO = "https://images.unsplash.com/photo-1580654712603-eb43273aff33?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1OTV8MHwxfHNlYXJjaHwxfHxtb2Rlcm4lMjBzcG9ydCUyMGNhciUyMG5pZ2h0fGVufDB8fHx8MTc4NTIyNzI3M3ww&ixlib=rb-4.1.0&q=85";
 
 export default function Login() {
-  const { login, formatApiError } = useAuth();
+  const { login, mfaVerify, formatApiError } = useAuth();
   const [email, setEmail] = useState("admin@fueltrack.app");
   const [password, setPassword] = useState("admin123");
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState("");
+  const [mfaChallenge, setMfaChallenge] = useState(null); // { tmp_token }
+  const [mfaCode, setMfaCode] = useState("");
   const navigate = useNavigate();
 
   const onSubmit = async (e) => {
@@ -19,9 +21,32 @@ export default function Login() {
     setErr("");
     setLoading(true);
     try {
-      await login(email, password);
+      const res = await login(email, password);
+      if (res && res.mfa_required) {
+        setMfaChallenge({ tmp_token: res.tmp_token });
+        toast.info("Enter your authenticator code");
+        return;
+      }
       toast.success("Signed in");
-      navigate("/");
+      const nextPath = res && res.is_super_admin ? "/admin" : "/";
+      navigate(nextPath);
+    } catch (e2) {
+      const msg = formatApiError(e2);
+      setErr(msg);
+      toast.error(msg);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const onMfaSubmit = async (e) => {
+    e.preventDefault();
+    setErr("");
+    setLoading(true);
+    try {
+      const u = await mfaVerify(mfaChallenge.tmp_token, mfaCode);
+      toast.success("Signed in");
+      navigate(u && u.is_super_admin ? "/admin" : "/");
     } catch (e2) {
       const msg = formatApiError(e2);
       setErr(msg);
@@ -73,46 +98,79 @@ export default function Login() {
         <form onSubmit={onSubmit} className="w-full max-w-md ft-fade-up" data-testid="login-form">
           <p className="ft-overline mb-3">SIGN IN</p>
           <h2 className="font-display text-4xl sm:text-5xl font-black tracking-tighter leading-none mb-8">
-            Welcome<br />back, driver.
+            {mfaChallenge ? <>Enter your<br />authenticator code.</> : <>Welcome<br />back, driver.</>}
           </h2>
 
-          <label className="ft-overline block mb-2">Email</label>
-          <input
-            type="email"
-            required
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] focus:ring-1 focus:ring-[#FF5A1F] transition-colors duration-200 mb-5"
-            placeholder="you@example.com"
-            data-testid="login-email-input"
-          />
+          {mfaChallenge ? (
+            <>
+              <label className="ft-overline block mb-2">6-digit TOTP code</label>
+              <input
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]{6}"
+                required
+                value={mfaCode}
+                onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] focus:ring-1 focus:ring-[#FF5A1F] mb-6 text-2xl tracking-widest"
+                placeholder="123456"
+                autoFocus
+                data-testid="login-mfa-input"
+              />
+              {err && <div className="mb-4 text-[#EF4444] text-sm border border-[#EF4444]/30 bg-[#EF4444]/10 p-3">{err}</div>}
+              <button
+                type="button"
+                onClick={onMfaSubmit}
+                disabled={loading || mfaCode.length !== 6}
+                className="w-full bg-[#FF5A1F] text-black font-bold px-6 py-3 hover:bg-[#E04F1A] disabled:opacity-60 inline-flex items-center justify-center gap-2"
+                data-testid="login-mfa-submit"
+              >
+                {loading && <Loader2 size={16} className="animate-spin" />} Verify
+              </button>
+              <button type="button" onClick={() => { setMfaChallenge(null); setMfaCode(""); setErr(""); }} className="mt-3 text-xs text-[#A3A3A3] hover:text-white">
+                Back to email/password
+              </button>
+            </>
+          ) : (
+            <>
+              <label className="ft-overline block mb-2">Email</label>
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] focus:ring-1 focus:ring-[#FF5A1F] transition-colors duration-200 mb-5"
+                placeholder="you@example.com"
+                data-testid="login-email-input"
+              />
 
-          <label className="ft-overline block mb-2">Password</label>
-          <input
-            type="password"
-            required
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] focus:ring-1 focus:ring-[#FF5A1F] transition-colors duration-200 mb-6"
-            placeholder="••••••••"
-            data-testid="login-password-input"
-          />
+              <label className="ft-overline block mb-2">Password</label>
+              <input
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="w-full bg-[#0A0A0A] border border-[#262626] px-4 py-3 font-mono text-white focus:outline-none focus:border-[#FF5A1F] focus:ring-1 focus:ring-[#FF5A1F] transition-colors duration-200 mb-6"
+                placeholder="••••••••"
+                data-testid="login-password-input"
+              />
 
-          {err && (
-            <div className="mb-4 text-[#EF4444] text-sm border border-[#EF4444]/30 bg-[#EF4444]/10 p-3">
-              {err}
-            </div>
+              {err && (
+                <div className="mb-4 text-[#EF4444] text-sm border border-[#EF4444]/30 bg-[#EF4444]/10 p-3">
+                  {err}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full bg-[#FF5A1F] text-black font-bold px-6 py-3 hover:bg-[#E04F1A] transition-colors duration-200 disabled:opacity-60 inline-flex items-center justify-center gap-2"
+                data-testid="login-submit-button"
+              >
+                {loading && <Loader2 size={16} className="animate-spin" />}
+                Sign in
+              </button>
+            </>
           )}
-
-          <button
-            type="submit"
-            disabled={loading}
-            className="w-full bg-[#FF5A1F] text-black font-bold px-6 py-3 hover:bg-[#E04F1A] transition-colors duration-200 disabled:opacity-60 inline-flex items-center justify-center gap-2"
-            data-testid="login-submit-button"
-          >
-            {loading && <Loader2 size={16} className="animate-spin" />}
-            Sign in
-          </button>
 
           <p className="mt-6 text-[#A3A3A3] text-sm">
             No account?{" "}

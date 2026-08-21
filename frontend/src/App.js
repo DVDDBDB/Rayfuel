@@ -8,6 +8,7 @@ import Register from "@/pages/Register";
 import Signup from "@/pages/Signup";
 import InviteAccept from "@/pages/InviteAccept";
 import LegalPage from "@/pages/LegalPage";
+import SuperAdmin from "@/pages/SuperAdmin";
 import Dashboard from "@/pages/Dashboard";
 import Vehicles from "@/pages/Vehicles";
 import Refuels from "@/pages/Refuels";
@@ -38,6 +39,7 @@ function App() {
           <Route path="/signup" element={<Signup />} />
           <Route path="/invite/:token" element={<InviteAccept />} />
           <Route path="/legal/:slug" element={<LegalPage />} />
+          <Route path="/admin" element={<SuperAdmin />} />
           <Route path="/forgot" element={<ForgotPassword />} />
           <Route path="/settings" element={<ProtectedShell><Settings /></ProtectedShell>} />
           <Route path="/" element={<ProtectedShell><Dashboard /></ProtectedShell>} />
